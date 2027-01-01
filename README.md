@@ -12,63 +12,67 @@
 </p>
 
 <p align="center">
-  <strong>Autopilot erledigt deine Computer-Aufgaben automatisch. Du schreibst auf, was gemacht werden soll — Autopilot macht's.</strong>
+  <strong>Autopilot does your computer chores for you. You write down what you want done — Autopilot does it.</strong>
 </p>
 
 <p align="center">
-  <img src="docs/media/tui-queue.png" alt="Autopilot im Terminal mit einer Liste von Aufgaben" width="780">
+  <img src="docs/media/tui-queue.png" alt="Autopilot in the terminal with a list of tasks" width="780">
 </p>
 <p align="center">
-  <sub>So sieht Autopilot im Terminal aus (dem schwarzen Textfenster): Du siehst alle Aufgaben und was gerade passiert.</sub>
+  <sub>This is Autopilot in the terminal (the black text window). It shows all your tasks and what's happening.</sub>
 </p>
 
-## Was es für dich tut
+## What it does for you
 
-- **Du sagst, was du willst.** Schreibe deine Aufgaben in eine einfache Liste.
-- **Autopilot arbeitet sie ab.** Eine Aufgabe nach der anderen, ohne dass du daneben sitzen musst.
-- **Es prüft, ob es geklappt hat.** Nur wenn ein Test klappt, wird die Änderung gespeichert.
+- **You say what you want.** Write your tasks in a simple list.
+- **Autopilot does them.** One task after another, without you sitting next to it.
+- **It checks if it worked.** Only when a test passes is the change saved.
 
-## So startest du
+## How to get started
 
-### 1. Installieren
+### 1. Install
 
 <p align="center">
-  <img src="docs/media/quickstart-install.png" alt="Terminal: Autopilot installieren" width="820">
+  <img src="docs/media/quickstart-install.png" alt="Terminal: install Autopilot" width="820">
 </p>
 
 ```bash
-git clone <dein-projekt-link> autopilot && cd autopilot && export AUTOPILOT_HOME="$PWD/.autopilot-state" && ./src/install.sh
+git clone <your-project-link> autopilot && cd autopilot && export AUTOPILOT_HOME="$PWD/.autopilot-state" && ./src/install.sh
 ```
 
-Ein Befehl holt Autopilot und richtet alles ein.
+One command gets Autopilot and sets everything up.
 
-### 2. Schlüssel eintragen
-
-```bash
-export PROVIDER_A_KEY="dein-schlüssel"
-```
-
-Schreibe deinen Schlüssel (wie ein Passwort für deinen Anbieter) in diese Zeile — er bleibt nur in deinem Terminal.
-
-### 3. Starten
+### 2. Add your key
 
 <p align="center">
-  <img src="docs/media/quickstart-tui.png" alt="Autopilot im Terminal starten" width="880">
+  <img src="docs/media/quickstart-provider.png" alt="Terminal: add your provider key" width="820">
+</p>
+
+```bash
+export PROVIDER_A_KEY="<your-api-key>"
+```
+
+Write your key (like a password for your AI provider) in this line — it stays only in your terminal.
+
+### 3. Start
+
+<p align="center">
+  <img src="docs/media/quickstart-tui.png" alt="Start Autopilot in the terminal" width="880">
 </p>
 
 ```bash
 .venv/bin/autopilot tui --state-dir "$AUTOPILOT_HOME"
 ```
 
-Ein Befehl öffnet Autopilot im Terminal.
+One command opens Autopilot in the terminal.
 
-## Mehr wissen?
+## Want to know more?
 
-Für Interessierte → ganze technische Doku:
+For curious people → the full technical docs:
 
-- [Kurzanleitung](docs/PRODUCT_QUICKSTART.md) (`PRODUCT_QUICKSTART`)
-- [Betrieb](docs/PRODUCT_OPERATIONS.md) (`PRODUCT_OPERATIONS`)
-- [Produktplan](docs/PRODUCT_PLAN.md) (`PRODUCT_PLAN`)
+- [Quickstart](docs/PRODUCT_QUICKSTART.md) (`PRODUCT_QUICKSTART`)
+- [Operations](docs/PRODUCT_OPERATIONS.md) (`PRODUCT_OPERATIONS`)
+- [Product plan](docs/PRODUCT_PLAN.md) (`PRODUCT_PLAN`)
 - [Roadmap](docs/PRODUCT_ROADMAP.md) (`PRODUCT_ROADMAP`)
-- [Notizen](src/NOTES.md) (`NOTES`)
-- [Änderungen](src/CHANGELOG.md) (`CHANGELOG`)
+- [Notes](src/NOTES.md) (`NOTES`)
+- [Changes](src/CHANGELOG.md) (`CHANGELOG`)
