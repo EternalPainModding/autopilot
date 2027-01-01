@@ -503,7 +503,7 @@ class EndlessPhaseTests(unittest.TestCase):
             repo.mkdir()
             state_dir = root / "state"
             capped = Policy(state_dir=state_dir, max_task_cost_usd=0.01)
-            _sup, report, _queue, store, ledger, _records, _reg = _run_endless(
+            _sup, report, _queue, store, ledger, records, _reg = _run_endless(
                 root,
                 repos=[str(repo)],
                 behavior=lambda task, workspace: HarnessResult(
@@ -527,6 +527,10 @@ class EndlessPhaseTests(unittest.TestCase):
             self.assertEqual(end["reason"], "cost_cap")
             state = json.loads(store.state_path.read_text(encoding="utf-8"))
             self.assertEqual(state["status"], "cost_stopped")
+            # The endless loop re-saves after the mid-run cost guard, which
+            # already persisted stop_reason; dropping it would leave state
+            # indistinguishable from a cost stop without a cause.
+            self.assertEqual(state["stop_reason"], f"cost_cap:{records[0].id}")
             self.assertEqual(state["endless_phase"]["end_reason"], "cost_cap")
             self.assertEqual(state["endless_phase"]["rounds"], 1)
 
