@@ -118,90 +118,165 @@ State oder Logs geschrieben.
 
 ## Loslegen
 
-Voraussetzungen: Linux, WSL2 oder Container mit `bash`, `git`, Python 3.11+
-und — für echte Läufe — der **OpenCode-CLI** im `PATH` (`opencode --version`)
-oder `AUTOPILOT_OPENCODE_BIN` darauf zeigend. Tests und die deterministische
-Stub-Demo brauchen kein OpenCode, kein Netzwerk und keinen API-Key.
+Autopilot ist ein **Tool**, das du einmal installierst. Danach arbeitet es
+gegen **dein Repository** — ein separates Git-Checkout mit dem Code, den du
+ändern willst. Nichts unten ändert dein Projekt, bis du einen Task startest,
+und das Autopilot-Checkout ist nicht dein Arbeits-Repository.
 
-### 1. Installieren
+### 1. Voraussetzungen
+
+- Linux, WSL2 oder ein Container mit `bash` und `git`.
+- Python 3.11+ (`python3 --version`).
+- Für echte Läufe: die **OpenCode-CLI, installiert mit einem konfigurierten
+  Modell** (Schritt 3). Der optionale Stub-Smoke in Schritt 6 braucht kein
+  OpenCode, kein Netzwerk und keinen API-Key.
+
+### 2. Teil A — Das Autopilot-Tool installieren (einmalig)
 
 <p align="center">
   <img src="docs/media/quickstart-install.png" alt="Autopilot im Terminal installieren" width="820">
 </p>
 
 ```bash
-git clone https://github.com/EternalPainModding/autopilot.git autopilot
-cd autopilot
+git clone https://github.com/EternalPainModding/autopilot.git ~/autopilot
+cd ~/autopilot
 export AUTOPILOT_HOME="$PWD/.autopilot-state"
-./src/install.sh --dry-run   # funktioniert ohne PyYAML oder .venv
+./src/install.sh --dry-run   # nur Vorschau; funktioniert ohne PyYAML oder .venv
 ./src/install.sh
 ```
 
-Der Installer prüft Python 3.11+, gibt einen `opencode`-Preflight aus
-(`opencode --version` / `AUTOPILOT_OPENCODE_BIN`), baut `.venv` aus der
-gehashten Lockdatei, installiert die CLI und prüft sie. Ein fehlendes
-OpenCode-Binary ist bei der Installation eine Warnung; ein echter Lauf mit dem
-Standard-Harness mappt es auf Exit-Code `2` mit handlungsfähiger Meldung. Der
-Installer liest und schreibt keine Secrets. Nutze `.venv/bin/autopilot`
-explizit oder `source .venv/bin/activate`.
+Der Installer prüft Python 3.11+, gibt einen `opencode`-Preflight aus (ein
+fehlendes Binary ist bei der Installation nur eine Warnung), baut `.venv` aus
+der gehashten Lockdatei, installiert die CLI und prüft sie. Er liest und
+schreibt keine Secrets. Nutze `.venv/bin/autopilot` explizit oder
+`source .venv/bin/activate`.
 
-### 2. Provider-Zugang konfigurieren
+### 3. OpenCode vorbereiten
 
-<p align="center">
-  <img src="docs/media/quickstart-provider.png" alt="Provider und Modellprofil konfigurieren" width="820">
-</p>
+OpenCode ist der Standard-Harness für echte Läufe. Er besitzt Provider-Endpoints
+und Auth in **seiner eigenen** Config; Autopilot übergibt nur die Modell-ID aus
+`tasks.yaml`.
 
-```bash
-export PROVIDER_A_KEY="<dein-api-key>"
-export AUTOPILOT_PROVIDERS_CONFIG="$PWD/providers.json"
-```
+1. Installiere die OpenCode-CLI nach der offiziellen Anleitung:
+   <https://opencode.ai/docs/>. Unter Linux/WSL2 ist der dokumentierte
+   Curl-Installer:
 
-Provider- und Modellprofil-Dateien sind Validierungs-/Status-Metadaten: Sie
-nennen `api_key_env` / `{env:NAME}`-Referenzen und enthalten nie Key-Werte.
-**OpenCode besitzt die eigentliche Provider-Endpoint- und Auth-Konfiguration**
-(eigene Config/Env); Autopilot übergibt nur die gewählte Modell-ID plus eine
-Allowlist-Umgebung, die die Provider-Env-Namen aus deiner Registry enthält.
-Vollständige Beispiele stehen im [Quickstart](docs/PRODUCT_QUICKSTART.md).
+   ```bash
+   curl -fsSL https://opencode.ai/v2/install | bash
+   ```
 
-### 3. Aufgabenliste schreiben
+2. Verbinde einen Provider und wähle ein Modell in OpenCode. Starte `opencode`,
+   nutze `/connect` für die Provider-Zugangsdaten und `/models` für die
+   Modellauswahl (siehe <https://opencode.ai/docs/providers/> und
+   <https://opencode.ai/docs/models/>). Um es als OpenCode-Standard zu setzen,
+   trage die ID in `~/.config/opencode/opencode.json` ein:
+
+   ```jsonc
+   {
+     "$schema": "https://opencode.ai/config.json",
+     "model": "anthropic/claude-sonnet-5-5"
+   }
+   ```
+
+   Nutze die exakte `provider/model`-ID, die `/models` für deinen verbundenen
+   Provider zeigt.
+
+3. Bestätige, dass die CLI im `PATH` liegt:
+
+   ```bash
+   opencode --version
+   ```
+
+Liegt `opencode` nicht im `PATH`, setze `AUTOPILOT_OPENCODE_BIN` auf den
+absoluten Pfad. Ein echter Lauf mit fehlendem Harness-Binary endet mit Exit `2`
+und einer klaren Meldung.
+
+### 4. Teil B — Autopilot auf dein Repository zeigen lassen
+
+Erstelle `~/autopilot/tasks.yaml`. Diese Datei konfiguriert das Tool; sie
+gehört **nicht** in dein Ziel-Repository. Setze `repo:` auf den Pfad des
+Repositories, das Autopilot bearbeiten soll (ein Git-Checkout), zum Beispiel
+`~/code/my-app`:
 
 ```yaml
 version: 2
 defaults:
-  repo: <dein-repo>
+  repo: ~/code/my-app                # Pfad zu DEINEM Repository, nicht Autopilot
   branch: work/autopilot
-  model: provider-a/model-a
+  model: anthropic/claude-sonnet-5-5 # die exakte ID aus OpenCode in Schritt 3
   harness: opencode
   verify: true
 tasks:
   - id: t1
     title: Erste verifizierte Aufgabe
-    prompt: Mach eine kleine, fokussierte Änderung.
+    prompt: Mach eine kleine, fokussierte Änderung und fasse sie in einem Satz zusammen.
     verify_commands:
       - "python3 -m unittest discover -s tests"
 ```
 
-### 4. Starten (Headless) und beobachten (schreibgeschütztes TUI)
+- Ersetze `~/code/my-app` durch den tatsächlichen Pfad zu deinem Repository
+  (absolute Pfade funktionieren ebenfalls).
+- Ersetze das Beispiel-`model` durch die exakte `provider/model`-ID, die du in
+  Schritt 3 konfiguriert hast.
+- Ersetze den Beispiel-eintrag in `verify_commands` durch den echten Test- oder
+  Lint-Befehl deines Projekts. Er läuft vor dem Commit in deinem Repository;
+  `verify: true` mit leerer Liste scheitert statt zu committen.
+- `branch` wird vor der Arbeit in deinem Repository erstellt oder ausgecheckt.
+  Geschützte Basis-Branches (`main`/`master`) werden abgelehnt, außer
+  `AUTOPILOT_ALLOW_PROTECTED_BRANCH=1` ist explizit gesetzt.
+
+### 5. Starten
+
+Aus `~/autopilot`:
 
 ```bash
 .venv/bin/autopilot run --tasks tasks.yaml --state-dir "$AUTOPILOT_HOME"
+```
+
+Beobachte das Append-only-Ledger in einem anderen Terminal:
+
+```bash
+tail -f "$AUTOPILOT_HOME/ledger.jsonl"
+```
+
+Danach das schreibgeschützte TUI öffnen:
+
+<p align="center">
+  <img src="docs/media/quickstart-tui.png" alt="Schreibgeschützte Autopilot-Terminal-Ansicht" width="820">
+</p>
+
+```bash
 .venv/bin/autopilot tui --state-dir "$AUTOPILOT_HOME"
 ```
 
-`autopilot run` ist der Runner. Das TUI ist eine schreibgeschützte Projektion
-desselben States und Ledgers; es führt keine Tasks aus. Für einen
-netzwerkfreien Smoke-Pfad mit dem deterministischen Stub-Fixture:
+`run` übernimmt Tasks, startet OpenCode in deinem Repository, prüft und
+committet nur verifizierte Arbeit auf dem Task-Branch. Pushes sind
+standardmäßig aus; `AUTOPILOT_ALLOW_PUSH=1` erlaubt sie (nie Force-Push). STOP
+ist kooperativ: `.venv/bin/autopilot stop --state-dir "$AUTOPILOT_HOME"`
+blockiert neue Claims und markiert wartende Tasks als `stopped`; der aktive
+Task läuft zu Ende und kann committen.
+
+### 6. Optional: Nachweis ohne Einrichtung
+
+Das deterministische Stub-Fixture läuft aus dem Autopilot-Checkout und braucht
+kein OpenCode, kein Netzwerk und keinen API-Key:
 
 ```bash
 .venv/bin/autopilot run --dry-run --tasks src/tests/fixtures/sample-tasks.yaml \
   --state-dir "$AUTOPILOT_HOME"
 .venv/bin/autopilot run --tasks src/tests/fixtures/sample-tasks.yaml \
-  --state-dir "$AUTOPILOT_HOME"   # Exit 1: dritter Task scheitert am Gate
+  --state-dir "$AUTOPILOT_HOME"   # Exit 1: dritter Task scheitert am Verify-Gate
 ```
 
-TUI-Tasten, Supervisionsbefehle, Recovery (`autopilot retry`) und das
-vollständige Task-Schema stehen im
-[Quickstart](docs/PRODUCT_QUICKSTART.md).
+### Fortgeschritten: Provider-Registry (BYOK) — nicht fürs Loslegen nötig
+
+In v0.2.1 ist die optionale Provider-Registry (`providers.json`,
+`AUTOPILOT_PROVIDERS_CONFIG`) nur Validierungs-/Status-Metadaten. Sie
+konfiguriert keinen Provider-Zugang: OpenCode besitzt weiterhin Endpoints und
+Auth. Autopilot übergibt die Modell-ID plus eine Allowlist-Umgebung, die die
+Provider-Env-Namen aus deiner Registry enthält. TUI-Tasten,
+Supervisionsbefehle, Recovery (`autopilot retry`) und das vollständige
+Task-Schema stehen im [Quickstart](docs/PRODUCT_QUICKSTART.md).
 
 ## Grenzen, Exit-Codes und STOP-Semantik
 
@@ -252,8 +327,8 @@ die `STOP`-Datei, um neue Claims zu erlauben.
 
 ## Dokumentation
 
-- [Quickstart](docs/PRODUCT_QUICKSTART.md) — erster Lauf, Provider-/Profil-
-  Konfiguration, Task-Schema, TUI-Tasten, Recovery.
+- [Quickstart](docs/PRODUCT_QUICKSTART.md) — erster Lauf, OpenCode-Einrichtung,
+  Task-Schema, TUI-Tasten, Recovery.
 - [Betrieb](docs/PRODUCT_OPERATIONS.md) — Supervision, Konfigurationsreferenz,
   Recovery-Runbook, Upgrade und Deinstallation.
 - [Produktplan](docs/PRODUCT_PLAN.md) — Architektur und Design-Grenzen.

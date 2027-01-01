@@ -1,31 +1,38 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 # Autopilot product quickstart
 
-This is the first-run guide for the clean-room product under `src/`. For
-architecture, supervision, configuration, and recovery detail see
-[PRODUCT_OPERATIONS.md](PRODUCT_OPERATIONS.md).
+This is the first-run guide for the clean-room product under `src/` and matches
+the README Getting Started steps. For architecture, supervision, configuration,
+and recovery detail see [PRODUCT_OPERATIONS.md](PRODUCT_OPERATIONS.md).
 
-## 1. Install
+## 1. Prerequisites
 
-Prerequisites: Linux/WSL2/container with `bash`, `git`, Python 3.11+, and — for
-real runs — the OpenCode CLI (`opencode --version`) or
-`AUTOPILOT_OPENCODE_BIN`. The installer runs an `opencode` preflight and warns
-if it is missing; tests and the deterministic `stub` harness work without it.
+- Linux, WSL2, or a container with `bash` and `git`.
+- Python 3.11+ (`python3 --version`).
+- For real runs: the **OpenCode CLI** installed **with a model configured**
+  (step 3), on `PATH` (`opencode --version`) or via `AUTOPILOT_OPENCODE_BIN`.
+  Tests and the deterministic `stub` harness need no OpenCode, no network, and
+  no API key.
+
+## 2. Part A — Install the tool (once)
+
+Autopilot is a tool installed in its own checkout; it runs against **your**
+repository, which is a separate git checkout.
 
 ```bash
-git clone https://github.com/EternalPainModding/autopilot.git autopilot
-cd autopilot
+git clone https://github.com/EternalPainModding/autopilot.git ~/autopilot
+cd ~/autopilot
 export AUTOPILOT_HOME="$PWD/.autopilot-state"
 ./src/install.sh --dry-run   # works without PyYAML or .venv
 ./src/install.sh
 ```
 
-The installer checks Python 3.11+, runs the OpenCode preflight, creates
-`.venv`, installs the hashed lock (`src/requirements.lock`) with
-`pip --require-hashes`, installs the checkout editable with `--no-deps`,
-creates `$AUTOPILOT_HOME/logs`, and verifies the CLI. It never touches
-secrets. Use `.venv/bin/autopilot` explicitly or `source .venv/bin/activate`
-(bare `autopilot` is not on `PATH`).
+The installer checks Python 3.11+, runs the OpenCode preflight (a missing
+binary is a warning at install time), creates `.venv`, installs the hashed lock
+(`src/requirements.lock`) with `pip --require-hashes`, installs the checkout
+editable with `--no-deps`, creates `$AUTOPILOT_HOME/logs`, and verifies the
+CLI. It never touches secrets. Use `.venv/bin/autopilot` explicitly or
+`source .venv/bin/activate` (bare `autopilot` is not on `PATH`).
 
 Supervision defaults live in `config/supervision.json` (watchdog
 interval/failure bound, health host/port, alert dedupe window and delivery
@@ -39,66 +46,77 @@ venv and generated systemd units later:
 ./src/uninstall.sh
 ```
 
-## 2. Configure provider access (BYOK, env-only)
+## 3. Get OpenCode ready
 
-Secrets live in your process environment only. Provider and model-profile
-files are validation/status metadata; they name environment variables and
-`{env:NAME}` placeholders, never key values. **OpenCode owns the actual
-provider endpoint and auth configuration** (its own config/env). Autopilot
-selects the model id and forwards a minimal allowlisted environment plus the
-provider env variable names named in your registry.
+OpenCode is the default real harness and owns provider endpoints and auth in
+its own config. Autopilot only passes the selected model id.
+
+Install OpenCode using the official instructions (<https://opencode.ai/docs/>);
+on Linux/WSL2 the documented curl installer is:
 
 ```bash
-export PROVIDER_A_KEY="<your-api-key>"
-export AUTOPILOT_PROVIDERS_CONFIG="$PWD/providers.json"
+curl -fsSL https://opencode.ai/v2/install | bash
+opencode --version
 ```
 
-```json
+Connect a provider and choose a model in OpenCode: run `opencode`, then use
+`/connect` and `/models` (see <https://opencode.ai/docs/providers/> and
+<https://opencode.ai/docs/models/>). To store the model as OpenCode's default,
+add it to `~/.config/opencode/opencode.json`:
+
+```jsonc
 {
-  "providers": [
-    {
-      "name": "provider-a",
-      "base_url": "https://<your-endpoint>/v1",
-      "api_key_env": "PROVIDER_A_KEY",
-      "default_model_profile": "profile-a",
-      "capabilities": ["chat", "tools"]
-    }
-  ]
+  "$schema": "https://opencode.ai/config.json",
+  "model": "anthropic/claude-sonnet-5-5"
 }
 ```
 
-Optionally point `AUTOPILOT_MODEL_PROFILES` at a model profiles JSON. Every
-profile requires `source` attribution; unknown keys and unscoped
-`chat_template_kwargs` are configuration errors:
+Use the exact `provider/model` id shown by `/models`. If `opencode` is not on
+`PATH`, set `AUTOPILOT_OPENCODE_BIN` to its absolute path. A real run with a
+missing harness binary exits `2` with an actionable message.
 
-```json
-{
-  "profiles": {
-    "profile-a": {
-      "model": "provider-a/model-a",
-      "source": "vendor documentation",
-      "provider": "provider-a",
-      "params": {"temperature": 0.7},
-      "fallback": ["provider-a/model-b"]
-    }
-  }
-}
+## 4. Part B — Point it at your repository and write `tasks.yaml`
+
+Create `~/autopilot/tasks.yaml`. It configures the tool; it is not part of your
+target repository. Set `repo:` to the path of the repository Autopilot should
+edit (for example `~/code/my-app`):
+
+```yaml
+version: 2
+defaults:
+  repo: ~/code/my-app                # path to YOUR repository, not Autopilot
+  branch: work/autopilot
+  model: anthropic/claude-sonnet-5-5 # the exact id from OpenCode in step 3
+  harness: opencode
+  verify: true
+tasks:
+  - id: t1
+    title: First verified task
+    prompt: Make a small, focused change and summarize it in one sentence.
+    verify_commands:
+      - "python3 -m unittest discover -s tests"
 ```
 
-For a local OpenAI-compatible server, use its URL and omit `api_key_env` (the
-provider status becomes `no_key_required`). No provider is hard-coded as the
-default. Resolved `{env:NAME}` values are never persisted into `state.json` or
-the ledger.
+- `repo` is the git checkout the agent works in; replace `~/code/my-app` with
+  the path to your own repository (absolute paths also work).
+- `branch` is checked out or created before work. Protected baselines
+  (`main`/`master`) are refused unless `AUTOPILOT_ALLOW_PROTECTED_BRANCH=1`.
+- `model` must be a real OpenCode `provider/model` id from step 3.
+- `verify_commands` runs in the workspace before commit. Verification is
+  fail-closed: `verify: true` with empty `verify_commands` is a hard failure
+  unless verification is explicitly disabled (`verify: false` or
+  `AUTOPILOT_REQUIRE_VERIFY=0`). Replace the example with your project's test
+  command.
 
-## 3. Write `tasks.yaml` v2
+### Full schema and fields
 
 ```yaml
 version: 2
 
 defaults:
-  repo: <your-repo>
+  repo: ~/code/my-app
   branch: work/autopilot
-  model: profile-a
+  model: anthropic/claude-sonnet-5-5
   harness: opencode
   verify: true
   commit_required: true
@@ -125,13 +143,15 @@ tasks:
 Key fields:
 
 - `id`, `title`, `prompt` — task identity and instruction text.
-- `repo`, `branch` — workspace checkout and branch. Autopilot checks out or
-  creates `branch` before work and refuses protected baselines (`main`/`master`)
-  unless `AUTOPILOT_ALLOW_PROTECTED_BRANCH=1` is set explicitly.
-- `model`, `fallback_model` — profile name or `provider/model` id, plus an
-  ordered comma-separated fallback chain. Fallback applies only to classified
-  transient failures (rate limit, quota/credit, timeout, unavailable
-  capability), never to auth/config errors.
+- `repo`, `branch` — workspace checkout (for example `~/code/my-app` for your
+  own repository, or `.` for the current checkout) and branch. Autopilot
+  checks out or creates `branch`
+  before work and refuses protected baselines (`main`/`master`) unless
+  `AUTOPILOT_ALLOW_PROTECTED_BRANCH=1` is set explicitly.
+- `model`, `fallback_model` — OpenCode `provider/model` id or profile name,
+  plus an ordered comma-separated fallback chain. Fallback applies only to
+  classified transient failures (rate limit, quota/credit, timeout,
+  unavailable capability), never to auth/config errors.
 - `deps` — task ids that must complete first; missing/failed deps block the
   dependent with a clear reason.
 - `verify_commands` — shell commands run in the workspace before commit with a
@@ -160,7 +180,27 @@ alone, and the state directory is excluded even when it lives inside the
 repository. Pushes require `AUTOPILOT_ALLOW_PUSH=1`, never force-push, and a
 failed push makes the run exit `1`.
 
-## 4. First verified task
+## 5. Run and observe
+
+```bash
+.venv/bin/autopilot run --tasks tasks.yaml --state-dir "$AUTOPILOT_HOME"
+.venv/bin/autopilot tui --state-dir "$AUTOPILOT_HOME"
+```
+
+`autopilot run` is the runner: it claims tasks, runs OpenCode, verifies,
+commits verified work on the task branch, and writes state and ledger. The TUI
+is a read-only projection of the same state/ledger; it does not execute tasks.
+STOP is cooperative: `.venv/bin/autopilot stop` (or TUI `s`) marks queued tasks
+stopped and the active task runs to completion and can commit.
+
+Exit codes: `0` completed, `1` partial failure (failed/blocked task, verify
+failure, push failure, or `--max-tasks` truncation with work remaining), `2`
+configuration error (including missing tasks file, missing `{env:NAME}`
+placeholder, or missing harness binary), `3` cost stop, `4` STOP, `5` other
+error (including `stall_policy: end_run`; the default `stop_process_group`
+stall fails/blocks the task and exits `1`).
+
+## 6. Optional: no-setup smoke
 
 Safe smoke path using the deterministic stub fixture (no network, no key, no
 OpenCode binary):
@@ -177,26 +217,62 @@ intentionally, so a real run exits `1` (partial failure) and leaves a clear
 failed task in `$AUTOPILOT_HOME/state.json` and
 `$AUTOPILOT_HOME/ledger.jsonl`.
 
-Then run your own list (headless is the runner):
+## 7. BYOK / advanced: provider registry (env-only)
+
+Secrets live in your process environment only. Provider and model-profile
+files are optional validation/status metadata; they name environment variables
+and `{env:NAME}` placeholders, never key values. **OpenCode owns the actual
+provider endpoint and auth configuration** (its own config/env). Autopilot
+selects the model id and forwards a minimal allowlisted environment plus the
+provider env variable names named in your registry. They do not configure
+provider access.
 
 ```bash
-.venv/bin/autopilot run --tasks tasks.yaml --state-dir "$AUTOPILOT_HOME"
+export AUTOPILOT_PROVIDERS_CONFIG="$PWD/providers.json"
+export AUTOPILOT_MODEL_PROFILES="$PWD/model_profiles.json"
 ```
 
-The TUI is a read-only projection of the same state/ledger:
+Set the variable named by `api_key_env` (for example `PROVIDER_A_KEY`) in your
+environment.
 
-```bash
-.venv/bin/autopilot tui --state-dir "$AUTOPILOT_HOME"
+```json
+{
+  "providers": [
+    {
+      "name": "provider-a",
+      "base_url": "https://<your-endpoint>/v1",
+      "api_key_env": "PROVIDER_A_KEY",
+      "default_model_profile": "profile-a",
+      "capabilities": ["chat", "tools"]
+    }
+  ]
+}
 ```
 
-Exit codes: `0` completed, `1` partial failure (failed/blocked task, verify
-failure, push failure, or `--max-tasks` truncation with work remaining), `2`
-configuration error (including missing tasks file, missing `{env:NAME}`
-placeholder, or missing harness binary), `3` cost stop, `4` STOP, `5` other
-error (including `stall_policy: end_run`; the default `stop_process_group`
-stall fails/blocks the task and exits `1`).
+Optionally point `AUTOPILOT_MODEL_PROFILES` at a model profiles JSON. Every
+profile requires `source` attribution; unknown keys and unscoped
+`chat_template_kwargs` are configuration errors:
 
-## 5. Terminal operator view (TUI)
+```json
+{
+  "profiles": {
+    "profile-a": {
+      "model": "google/gemini-2.5-flash",
+      "source": "provider documentation",
+      "provider": "provider-a",
+      "params": {"temperature": 0.7},
+      "fallback": ["google/gemini-2.5-flash-lite"]
+    }
+  }
+}
+```
+
+For a local OpenAI-compatible server, use its URL and omit `api_key_env` (the
+provider status becomes `no_key_required`). No provider is hard-coded as the
+default. Resolved `{env:NAME}` values are never persisted into `state.json` or
+the ledger.
+
+## 8. Terminal operator view (TUI)
 
 ```bash
 .venv/bin/autopilot tui --state-dir "$AUTOPILOT_HOME"
@@ -226,7 +302,7 @@ Recovery and inspection commands:
 .venv/bin/autopilot health --state-dir "$AUTOPILOT_HOME" --json
 ```
 
-## 6. Verify the installation
+## 9. Verify the installation
 
 ```bash
 bin/autopilot-check
