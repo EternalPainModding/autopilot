@@ -30,6 +30,19 @@ commits what passes, and moves on.
 No cloud account, no hosted control plane, no built-in account system.
 Bring your own key (BYOK).
 
+## See it work
+
+<p align="center">
+  <img src="media/demo-step1-run.png" alt="Terminal: autopilot run --tasks tasks.yaml --state-dir autopilot-state" width="820">
+</p>
+<p align="center"><sub><b>1 &mdash; run it</b>: give it a repository and a task list.</sub></p>
+
+<p align="center">
+  <img src="media/demo-step2-result.png" alt="Terminal: the result — the verified task was committed, the failing task was not" width="820">
+</p>
+<p align="center"><sub><b>2 &mdash; the result</b>: only verified work is committed;
+the failing task is left alone (run exits 1).</sub></p>
+
 ## Start here
 
 | Document | What's in it |
