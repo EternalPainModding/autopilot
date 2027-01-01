@@ -37,7 +37,7 @@ Stop-Knopf bleiben bei dir. Kein Cloud-Konto, keine gehostete Control Plane,
 keine Telemetrie; Secrets bleiben in der Umgebung und werden nie in Config,
 State oder Logs geschrieben.
 
-## Demo: kompletter Loop (Fail-Gate + Commit)
+## Demo: der verifizierte Loop
 
 <p align="center">
   <img src="docs/media/demo-step1-run.png" alt="Terminal: autopilot run --tasks tasks.yaml --state-dir autopilot-state" width="820">
@@ -47,11 +47,11 @@ State oder Logs geschrieben.
 </p>
 
 <p align="center">
-  <img src="docs/media/demo-step2-result.png" alt="Terminal: das Ergebnis — verifizierte Aufgabe committet, fehlerhafte nicht" width="820">
+  <img src="docs/media/demo-step2-result.png" alt="Terminal: nach dem Lauf — die verifizierte Aufgabe ist ein Commit auf dem Task-Branch" width="820">
 </p>
 <p align="center">
-  <sub><b>2 &mdash; das Ergebnis</b>: nur verifizierte Arbeit wird committet; die fehlerhafte
-  Aufgabe bleibt unangetastet (Lauf endet mit Exit 1). Aus einem echten Lauf.</sub>
+  <sub><b>2 &mdash; verifiziert und committet</b>: die Aufgabe besteht ihr Verify-Gate und landet
+  als Commit auf dem Task-Branch. Arbeit, die die Verifikation nicht besteht, wird nie committet.</sub>
 </p>
 
 ## Für wen das ist — und für wen nicht
