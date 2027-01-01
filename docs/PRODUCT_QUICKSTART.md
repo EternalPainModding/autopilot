@@ -143,7 +143,7 @@ tasks:
 Key fields:
 
 - `id`, `title`, `prompt` — task identity and instruction text.
-- `repo`, `branch` — workspace checkout (for example `~/code/my-app` for your
+- `repo`, `branch` — workspace checkout (for example `<your-repo>` for your
   own repository, or `.` for the current checkout) and branch. Autopilot
   checks out or creates `branch`
   before work and refuses protected baselines (`main`/`master`) unless

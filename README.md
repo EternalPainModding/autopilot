@@ -241,7 +241,8 @@ Then open the read-only TUI:
 ```
 
 `run` claims tasks, runs OpenCode in your repository, verifies, and commits
-only verified work on the task branch. Pushes are off by default; set
+only verified work on the task branch. The TUI is a read-only projection of the
+same state and ledger; it does not execute tasks. Pushes are off by default; set
 `AUTOPILOT_ALLOW_PUSH=1` to allow them (never force-push). STOP is cooperative:
 `.venv/bin/autopilot stop --state-dir "$AUTOPILOT_HOME"` blocks new claims and
 marks queued tasks stopped; the active task runs to completion and can commit.
@@ -264,7 +265,8 @@ In v0.2.1 the optional provider registry (`providers.json`,
 `AUTOPILOT_PROVIDERS_CONFIG`) is validation/status metadata only. It does not
 configure provider access: OpenCode still owns endpoints and auth. Autopilot
 passes the model id plus an allowlisted environment that includes the provider
-env var names named by the registry. See the
+env var names named by the registry (set the variable named by `api_key_env`,
+for example `PROVIDER_A_KEY`). See the
 [quickstart](docs/PRODUCT_QUICKSTART.md) for the registry and model-profile
 JSON, TUI keys, supervision commands, recovery (`autopilot retry`), and the
 full task schema.

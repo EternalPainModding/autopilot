@@ -250,7 +250,9 @@ Danach das schreibgeschützte TUI öffnen:
 ```
 
 `run` übernimmt Tasks, startet OpenCode in deinem Repository, prüft und
-committet nur verifizierte Arbeit auf dem Task-Branch. Pushes sind
+committet nur verifizierte Arbeit auf dem Task-Branch. Das TUI ist eine
+schreibgeschützte Projektion desselben States und Ledgers; es führt keine Tasks
+aus. Pushes sind
 standardmäßig aus; `AUTOPILOT_ALLOW_PUSH=1` erlaubt sie (nie Force-Push). STOP
 ist kooperativ: `.venv/bin/autopilot stop --state-dir "$AUTOPILOT_HOME"`
 blockiert neue Claims und markiert wartende Tasks als `stopped`; der aktive
@@ -274,7 +276,8 @@ In v0.2.1 ist die optionale Provider-Registry (`providers.json`,
 `AUTOPILOT_PROVIDERS_CONFIG`) nur Validierungs-/Status-Metadaten. Sie
 konfiguriert keinen Provider-Zugang: OpenCode besitzt weiterhin Endpoints und
 Auth. Autopilot übergibt die Modell-ID plus eine Allowlist-Umgebung, die die
-Provider-Env-Namen aus deiner Registry enthält. TUI-Tasten,
+Provider-Env-Namen aus deiner Registry enthält (setze die von `api_key_env`
+benannte Variable, z. B. `PROVIDER_A_KEY`). TUI-Tasten,
 Supervisionsbefehle, Recovery (`autopilot retry`) und das vollständige
 Task-Schema stehen im [Quickstart](docs/PRODUCT_QUICKSTART.md).
 
