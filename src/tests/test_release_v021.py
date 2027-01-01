@@ -477,6 +477,113 @@ class GitSafetyTests(unittest.TestCase):
                 "100755",
             )
 
+    def test_commit_records_staged_rename_from_task(self):
+        # Regression: committing only the rename destination left the removed
+        # source staged in the index and out of HEAD. A task-driven "git mv"
+        # must land as a rename with both halves in the commit.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp), branch="experimental")
+            (repo / "old.txt").write_text("old\n", encoding="utf-8")
+            _git(repo, "add", "old.txt")
+            _git(repo, "commit", "-q", "-m", "base")
+            head_before = current_head(repo)
+            snapshot = pre_task_snapshot(repo)
+
+            _git(repo, "mv", "old.txt", "new.txt")
+            (repo / "new.txt").write_text("old edited\n", encoding="utf-8")
+
+            result = commit_verified_work(
+                Task(id="t1", commit_required=True),
+                repo,
+                base_head=head_before,
+                pre_snapshot=snapshot,
+            )
+            self.assertTrue(result.commit_present, result.reason)
+            self.assertEqual(result.reason, "committed")
+            self.assertNotEqual(_git(repo, "cat-file", "-e", "HEAD:old.txt").returncode, 0)
+            self.assertEqual(_git(repo, "show", "HEAD:new.txt").stdout, "old edited\n")
+            self.assertEqual(_git(repo, "status", "--porcelain").stdout, "")
+
+    def test_commit_leaves_untouched_preexisting_staged_rename_pending(self):
+        # Regression: a rename staged before the task is pre-existing work.
+        # It must stay out of the task commit and remain staged in the index,
+        # while the task's own changes still commit cleanly.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp), branch="experimental")
+            (repo / "old.txt").write_text("old\n", encoding="utf-8")
+            _git(repo, "add", "old.txt")
+            _git(repo, "commit", "-q", "-m", "base")
+            _git(repo, "mv", "old.txt", "new.txt")
+            head_before = current_head(repo)
+            snapshot = pre_task_snapshot(repo)
+
+            (repo / "good.txt").write_text("task\n", encoding="utf-8")
+
+            result = commit_verified_work(
+                Task(id="t1", commit_required=True),
+                repo,
+                base_head=head_before,
+                pre_snapshot=snapshot,
+            )
+            self.assertTrue(result.commit_present, result.reason)
+            self.assertEqual(result.reason, "committed")
+            # The rename itself was not part of the task diff: the task commit
+            # contains only the new task file, HEAD still has the original
+            # file, and the rename destination is absent from HEAD.
+            self.assertEqual(
+                set(
+                    _git(
+                        repo,
+                        "show",
+                        "--name-only",
+                        "--pretty=format:",
+                        "HEAD",
+                    )
+                    .stdout.split()
+                ),
+                {"good.txt"},
+            )
+            self.assertEqual(_git(repo, "show", "HEAD:old.txt").stdout, "old\n")
+            self.assertNotEqual(_git(repo, "cat-file", "-e", "HEAD:new.txt").returncode, 0)
+            # The untouched pre-existing rename is still pending in the index.
+            cached = _git(repo, "diff", "--cached", "--name-status").stdout
+            self.assertIn("old.txt", cached)
+            self.assertIn("new.txt", cached)
+
+    def test_commit_commits_preexisting_rename_when_destination_edited(self):
+        # A pre-existing staged rename whose destination the task edits cannot
+        # be committed as a bare modification without leaving HEAD with the
+        # old path and a stale staged deletion. Committing the owned
+        # destination records the rename (and mode) as a whole.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp), branch="experimental")
+            (repo / "old.txt").write_text("old\n", encoding="utf-8")
+            _git(repo, "add", "old.txt")
+            _git(repo, "commit", "-q", "-m", "base")
+            _git(repo, "mv", "old.txt", "new.txt")
+            head_before = current_head(repo)
+            snapshot = pre_task_snapshot(repo)
+
+            (repo / "new.txt").write_text("edited by task\n", encoding="utf-8")
+            os.chmod(repo / "new.txt", 0o755)
+
+            result = commit_verified_work(
+                Task(id="t1", commit_required=True),
+                repo,
+                base_head=head_before,
+                pre_snapshot=snapshot,
+            )
+            self.assertTrue(result.commit_present, result.reason)
+            self.assertEqual(result.reason, "committed")
+            self.assertNotIn(
+                "old.txt", _git(repo, "ls-tree", "-r", "--name-only", "HEAD").stdout.split()
+            )
+            self.assertEqual(_git(repo, "show", "HEAD:new.txt").stdout, "edited by task\n")
+            self.assertEqual(
+                _git(repo, "ls-tree", "HEAD", "new.txt").stdout.split()[0], "100755"
+            )
+            self.assertEqual(_git(repo, "status", "--porcelain").stdout, "")
+
     def test_push_denies_branch_mismatch(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = _init_repo(Path(tmp), branch="experimental")

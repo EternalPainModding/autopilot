@@ -26,6 +26,12 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
   HEAD version. It is now skipped (and dropped from the index when introduced
   during the task), so the commit still includes the task's real edits
   instead of failing with a pathspec error and discarding them.
+- **Commit includes staged rename sources:** committing only the destination
+  of a rename (a task-driven `git mv`, or a destination the task edited that
+  was already staged before the task) left the old path deleted only in the
+  index while HEAD still contained it. The commit now records the rename's
+  source when the destination is task-owned; an untouched pre-existing staged
+  rename still stays out of the task commit.
 - **Watchdog rebuilds quarantined state from the ledger:** when `state.json`
   is corrupt but `ledger.jsonl` has task history, `watchdog --fix` now rebuilds
   the task queue and saves it (marked as recovered) instead of writing an
@@ -36,8 +42,9 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
 
 - Regression coverage for the endless cost-cap `stop_reason` invariant, TUI
   endless-phase rendering, single-file fingerprint exclusion, the index-only
-  phantom commit case, and watchdog rebuilding a quarantined state from the
-  ledger.
+  phantom commit case, staged-rename commits (task renames, untouched
+  pre-existing renames, edited pre-existing destinations), and watchdog
+  rebuilding a quarantined state from the ledger.
 
 ## [0.2.1] — 2027-01-01
 

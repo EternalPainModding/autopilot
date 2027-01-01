@@ -315,20 +315,54 @@ def _mode_deltas(workspace: Path) -> dict[str, str]:
     return deltas
 
 
-def _dirty_fingerprints(workspace: Path) -> dict[str, str]:
-    """Snapshot dirty/untracked paths with a content fingerprint each.
+def _path_fingerprint(
+    workspace: Path,
+    path: str,
+    status: str,
+    track_modes: bool,
+) -> str:
+    """Describe one git status path, including content, mode, and absence."""
+    fingerprint = status
+    target = workspace / path
+    try:
+        if target.is_symlink():
+            fingerprint += ":link:" + os.readlink(target)
+        elif target.is_file():
+            digest = hashlib.sha256()
+            with target.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(65536), b""):
+                    digest.update(chunk)
+            fingerprint += ":sha256:" + digest.hexdigest()
+        elif target.exists():
+            fingerprint += ":exists"
+        else:
+            fingerprint += ":missing"
+        if status == "??" and track_modes:
+            # Untracked files carry no index mode, but git records the
+            # worktree executable bit when the task adds them.
+            stat = target.stat()
+            fingerprint += (
+                ":mode:"
+                + ("100755" if stat.st_mode & 0o100 else "100644")
+            )
+    except OSError:
+        fingerprint += ":unreadable"
+    return fingerprint
 
-    Fingerprints include mode deltas when git tracks them so a chmod-only task
-    change (including on an already-dirty file) is not mistaken for no work.
-    """
+
+def _dirty_entries_with_renames(
+    workspace: Path,
+) -> tuple[dict[str, str], list[tuple[str, str]]]:
+    """Return dirty fingerprints plus rename destinations to their sources."""
     workspace = Path(workspace)
     completed = _git(workspace, "status", "--porcelain=v1", "-z", "-uall")
     if completed.returncode != 0:
-        return {}
+        return {}, []
     track_modes = _tracks_file_modes(workspace)
     raw = completed.stdout or ""
     tokens = raw.split("\0")
     entries: dict[str, str] = {}
+    renames: list[tuple[str, str]] = []
     index = 0
     while index < len(tokens):
         token = tokens[index]
@@ -340,38 +374,38 @@ def _dirty_fingerprints(workspace: Path) -> dict[str, str]:
         status = token[:2]
         path = token[3:]
         # Renames/copies include the original path as the next NUL token.
+        source = ""
         if status[0] in {"R", "C"} or status[1] in {"R", "C"}:
-            index += 1
-        fingerprint = status
-        target = workspace / path
-        try:
-            if target.is_symlink():
-                fingerprint += ":link:" + os.readlink(target)
-            elif target.is_file():
-                digest = hashlib.sha256()
-                with target.open("rb") as handle:
-                    for chunk in iter(lambda: handle.read(65536), b""):
-                        digest.update(chunk)
-                fingerprint += ":sha256:" + digest.hexdigest()
-            elif target.exists():
-                fingerprint += ":exists"
-            else:
-                fingerprint += ":missing"
-            if status == "??" and track_modes:
-                # Untracked files carry no index mode, but git records the
-                # worktree executable bit when the task adds them.
-                stat = target.stat()
-                fingerprint += (
-                    ":mode:"
-                    + ("100755" if stat.st_mode & 0o100 else "100644")
-                )
-        except OSError:
-            fingerprint += ":unreadable"
-        entries[path] = fingerprint
+            if index < len(tokens):
+                source = tokens[index]
+                index += 1
+        entries[path] = _path_fingerprint(
+            workspace, path, status, track_modes
+        )
+        if status[0] == "R" and source:
+            # Keep the deleted source in the snapshot. Its fingerprint uses
+            # the index-side rename status only: folding in the destination's
+            # worktree status would make the source look task-owned just
+            # because the agent edited the renamed file, even before the
+            # destination itself is considered.
+            entries[source] = _path_fingerprint(
+                workspace, source, status[0] + " ", track_modes
+            )
+            renames.append((path, source))
     if track_modes:
         for path, delta in _mode_deltas(workspace).items():
             if path in entries:
                 entries[path] += f":mode:{delta}"
+    return entries, renames
+
+
+def _dirty_fingerprints(workspace: Path) -> dict[str, str]:
+    """Snapshot dirty/untracked paths with a content fingerprint each.
+
+    Fingerprints include mode deltas when git tracks them so a chmod-only task
+    change (including on an already-dirty file) is not mistaken for no work.
+    """
+    entries, _renames = _dirty_entries_with_renames(Path(workspace))
     return entries
 
 
@@ -441,9 +475,14 @@ def task_produced_paths(
     staged and then deleted -- cannot be committed and would otherwise make
     the commit pathspec fail, dropping unrelated task changes. Task-
     introduced ghosts are also removed from the index so the worktree/index
-    stay consistent; pre-existing index entries are left untouched.
+    stay consistent; pre-existing index entries are left untouched. Staged
+    renames (``git mv``) contribute the deleted source so the commit records
+    the rename instead of leaving its deletion staged. A rename is included
+    when the task owns its destination (the source is then in HEAD for a real
+    rename, so the commit records both halves); an untouched pre-existing
+    staged rename stays out of the commit.
     """
-    current = _dirty_fingerprints(Path(workspace))
+    current, renames = _dirty_entries_with_renames(Path(workspace))
     before = pre_snapshot or {}
     prefixes = _relative_exclude_prefixes(workspace, exclude_paths)
     produced: list[str] = []
@@ -467,6 +506,18 @@ def task_produced_paths(
                         )
                     continue
             produced.append(path)
+    # A staged rename is committed when its destination is task-owned so the
+    # commit records the rename instead of committing just the destination
+    # and leaving the deletion (of the old path and of a pre-existing rename)
+    # behind. An index-only source -- a brand-new file the task staged and
+    # then renamed -- is not tracked in HEAD and must not become a commit
+    # pathspec.
+    produced_set = set(produced)
+    for destination, source in renames:
+        if destination not in produced_set or source in produced_set:
+            continue
+        if _tracked_in_head(workspace, source):
+            produced.append(source)
     return produced
 
 
@@ -565,20 +616,30 @@ def commit_verified_work(
             reason="no_task_changes_to_commit",
         )
     # Stage only the selected task-owned paths; never a blind `git add -A`.
-    # Pathspecs are literal so a task-owned file such as ":colon.txt" is
-    # matched by name rather than treated as pathspec magic.
-    added = _git(
-        workspace,
-        "add",
-        "--",
-        *paths,
-        literal_pathspecs=True,
-    )
-    if added.returncode != 0:
-        return CommitResult(
-            commit_present=False,
-            reason=f"git_add_failed:{added.stderr.strip()[:200]}",
+    # Missing paths (deletions, and the source half of a staged rename) are
+    # deliberately not passed to `git add`: git reports no matching files for
+    # a path deleted in the index, and `git commit --only` records the
+    # deletion from the pathspec itself. Pathspecs are literal so a task-owned
+    # file such as ":colon.txt" is matched by name rather than treated as
+    # pathspec magic.
+    add_paths = [
+        path
+        for path in paths
+        if (workspace / path).exists() or (workspace / path).is_symlink()
+    ]
+    if add_paths:
+        added = _git(
+            workspace,
+            "add",
+            "--",
+            *add_paths,
+            literal_pathspecs=True,
         )
+        if added.returncode != 0:
+            return CommitResult(
+                commit_present=False,
+                reason=f"git_add_failed:{added.stderr.strip()[:200]}",
+            )
     message = f"autopilot: {task.id} {task.title}".strip()
     # Commit only the task paths: plain `git commit` would sweep any
     # pre-existing staged changes into the task commit, while `--only`
