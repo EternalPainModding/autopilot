@@ -1319,7 +1319,15 @@ class Supervisor:
             )
             task = spec.to_task()
             workspace = Path(task.repo).expanduser() if task.repo else Path.cwd()
-            before_fingerprint = workspace_fingerprint(workspace)
+            # Autopilot's own ledger/state/memory must not count as task
+            # progress when the state directory lives inside the workspace
+            # (e.g. the documented AUTOPILOT_HOME="$PWD/.autopilot-state").
+            state_exclude = [
+                Path(self.store.state_dir).expanduser().resolve()
+            ]
+            before_fingerprint = workspace_fingerprint(
+                workspace, exclude_paths=state_exclude
+            )
             before_head = current_head(workspace)
             try:
                 self.queue.add_task(task)
@@ -1412,7 +1420,9 @@ class Supervisor:
             )
             result = self._execute_claimed_guarded(claimed, chain)
             workspace = Path(task.repo).expanduser() if task.repo else Path.cwd()
-            after_fingerprint = workspace_fingerprint(workspace)
+            after_fingerprint = workspace_fingerprint(
+                workspace, exclude_paths=state_exclude
+            )
             after_head = current_head(workspace)
             changed = (
                 before_fingerprint != after_fingerprint

@@ -93,6 +93,7 @@ def _run_endless(
     stop_after=None,
     progress_hooks=None,
     store_hook=None,
+    state_dir: Path | None = None,
 ):
     mapping = {
         "version": 2,
@@ -122,8 +123,8 @@ def _run_endless(
     if stop_after is not None:
         mapping["stop_after"] = stop_after
     registry = parse_registry_mapping(mapping)
-    state_dir = tmp / "state"
-    store = StateStore(state_dir)
+    resolved_state_dir = state_dir or (tmp / "state")
+    store = StateStore(resolved_state_dir)
     ledger = Ledger(store.ledger_path)
     queue = Queue(registry.tasks, ledger=ledger, stop_after=registry.stop_after)
     records: list[Task] = []
@@ -208,6 +209,36 @@ class EndlessRegistryTests(unittest.TestCase):
 
 
 class EndlessPhaseTests(unittest.TestCase):
+    def test_endless_progress_ignores_state_dir_inside_repo(self):
+        # Regression: with the documented default layout
+        # (state dir inside the workspace), autopilot's own state/ledger
+        # writes must not satisfy check_progress for a no-op round.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            _sup, report, queue, store, ledger, records, _reg = _run_endless(
+                root,
+                repos=[str(repo)],
+                behavior=lambda task, workspace: True,
+                max_consecutive_failures=1,
+                max_rounds=3,
+                check_progress=True,
+                state_dir=repo / "state",
+            )
+            self.assertEqual(report.endless["rounds"], 1)
+            self.assertEqual(
+                report.endless["end_reason"], "max_consecutive_failures"
+            )
+            events = [
+                event
+                for event in ledger.read_all()
+                if event["kind"] == "endless_no_progress"
+            ]
+            self.assertEqual(len(events), 1)
+            self.assertFalse(events[0]["changed"])
+            self.assertEqual(len(records), 1)
+
     def test_rotation_memory_snapshot_and_clean_max_rounds_end(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -335,6 +366,42 @@ class EndlessPhaseTests(unittest.TestCase):
             ]
             self.assertEqual([e["consecutive"] for e in failures], [1, 1, 2])
             self.assertEqual(failures[-1]["round"], 4)
+
+    def test_default_progress_requires_real_change_outside_state_dir(self):
+        # Negative control: with the state directory outside the workspace the
+        # default progress rule must still require a real workspace change.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            changed = {"done": False}
+
+            def behavior(task: Task, workspace: Path) -> bool:
+                if not changed["done"]:
+                    changed["done"] = True
+                    (workspace / "work.txt").write_text("done", encoding="utf-8")
+                return True
+
+            _sup, report, _queue, _store, ledger, records, _reg = _run_endless(
+                root,
+                repos=[str(repo)],
+                behavior=behavior,
+                max_consecutive_failures=1,
+                max_rounds=3,
+                check_progress=True,
+            )
+            self.assertEqual(len(records), 2)
+            self.assertEqual(
+                report.endless["end_reason"], "max_consecutive_failures"
+            )
+            no_progress = [
+                event
+                for event in ledger.read_all()
+                if event["kind"] == "endless_no_progress"
+            ]
+            self.assertEqual(len(no_progress), 1)
+            self.assertEqual(no_progress[0]["round"], 2)
+            self.assertFalse(no_progress[0]["changed"])
 
     def test_check_progress_hook_no_progress_counts_toward_failure_cap(self):
         with tempfile.TemporaryDirectory() as tmp:
