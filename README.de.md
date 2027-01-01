@@ -40,12 +40,18 @@ State oder Logs geschrieben.
 ## Demo: kompletter Loop (Fail-Gate + Commit)
 
 <p align="center">
-  <img src="docs/media/demo-loop.gif" alt="Autopilot-Demo: Task 1 besteht Verify und wird committet; Task 2 scheitert am Verify-Gate und wird nicht committet" width="820">
+  <img src="docs/media/demo-step1-run.png" alt="Terminal: autopilot run --tasks tasks.yaml --state-dir autopilot-state" width="820">
 </p>
 <p align="center">
-  <sub>Aufgezeichnet aus einem echten Lauf: Task 1 besteht Verify und wird
-  committet; Task 2 scheitert am Verify-Gate und wird nicht committet (Lauf
-  endet mit Exit 1).</sub>
+  <sub><b>1 &mdash; starten</b>: Repository und Aufgabenliste übergeben.</sub>
+</p>
+
+<p align="center">
+  <img src="docs/media/demo-step2-result.png" alt="Terminal: das Ergebnis — verifizierte Aufgabe committet, fehlerhafte nicht" width="820">
+</p>
+<p align="center">
+  <sub><b>2 &mdash; das Ergebnis</b>: nur verifizierte Arbeit wird committet; die fehlerhafte
+  Aufgabe bleibt unangetastet (Lauf endet mit Exit 1). Aus einem echten Lauf.</sub>
 </p>
 
 ## Für wen das ist — und für wen nicht
