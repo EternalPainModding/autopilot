@@ -122,7 +122,7 @@ bin/autopilot-check                  # or: autopilot check --root .
   PYTHONPATH=src .venv/bin/python -m unittest discover -s src/tests
   ```
 
-- Current count: **386 tests** (`Ran 386 tests ... OK` with the pinned deps in
+- Current count: **399 tests** (`Ran 399 tests ... OK` with the pinned deps in
   `.venv`, zero skips). A system Python without Textual skips the optional
   Textual tests (21 skips); use `.venv/bin/python` for the full zero-skip
   suite.

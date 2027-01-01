@@ -5,6 +5,28 @@ All notable changes to Autopilot. Autopilot began as a private tool (v0.1)
 that proved the approach in daily use; v0.2 is the clean, self-hosted,
 community-ready rewrite.
 
+## [Unreleased]
+
+Endless-phase resilience and commit-safety hardening on top of 0.2.1.
+
+### Fixed
+
+- **Endless reason stays in persisted state:** regression coverage pins
+  `stop_reason=cost_cap:<task>` in `state.json` when an endless run ends on a
+  per-task cost cap, so the persisted state continues to match the report and
+  ledger (`endless_phase_end reason=cost_cap`).
+- **TUI shows the endless phase:** the Status view renders the persisted phase
+  summary (`end_reason`, rounds, failures, and stop/stall/cost flags) instead
+  of exposing it only through the headless summary and ledger.
+- **Workspace fingerprint exclusions:** `workspace_fingerprint` now honors
+  single-file exclusion paths, not just directory subtrees (state files and
+  lockfiles can be excluded without affecting progress detection).
+
+### Tests
+
+- Regression coverage for the endless cost-cap `stop_reason` invariant, TUI
+  endless-phase rendering, and single-file fingerprint exclusion.
+
 ## [0.2.1] — 2027-01-01
 
 Fixes every finding from three independent adversarial reviews (DeepSeek,
