@@ -37,15 +37,14 @@ Stop-Knopf bleiben bei dir. Kein Cloud-Konto, keine gehostete Control Plane,
 keine Telemetrie; Secrets bleiben in der Umgebung und werden nie in Config,
 State oder Logs geschrieben.
 
-## Demo: der verifizierte Loop
 
 <p align="center">
-  <img src="docs/media/demo-verified-loop.gif" alt="Autopilot-Demo: Aufgabenliste übergeben, der Agent arbeitet sie ab, verifizierte Arbeit wird committet" width="820">
+  <img src="docs/media/demo-loop.gif" alt="Autopilot-Demo: Task 1 besteht Verify und wird committet; Task 2 scheitert am Verify-Gate und wird nicht committet" width="820">
 </p>
 <p align="center">
-  <sub>Aus einem echten Lauf, drei Schritte: <b>1</b> Repository und Aufgabenliste übergeben &middot;
-  <b>2</b> der Agent arbeitet die Aufgaben ab und verifiziert jede &middot;
-  <b>3</b> verifizierte Arbeit landet als Commit — was die Verifikation nicht besteht, wird nie committet.</sub>
+  <sub>Aufgezeichnet aus einem echten Lauf: Task 1 besteht Verify und wird
+  committet; Task 2 scheitert am Verify-Gate und wird nicht committet (Lauf
+  endet mit Exit 1).</sub>
 </p>
 
 
