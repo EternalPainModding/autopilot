@@ -1728,6 +1728,28 @@ def _status_body(
         kv("state_dir", projection.state_dir),
         kv("updated_at", projection.updated_at or "-"),
     ]
+    phase = projection.endless_phase
+    if phase:
+        # The endless phase summary is persisted at the end of a phase; show
+        # it so the last endless outcome is visible in the TUI status view
+        # instead of only in the headless summary/ledger.
+        lines.extend(
+            [
+                "",
+                "  ── endless phase",
+                kv("endless_end_reason", phase.get("end_reason", "-")),
+                kv("endless_rounds", phase.get("rounds", "-")),
+                kv("endless_failures", phase.get("failures", "-")),
+            ]
+        )
+        if phase.get("stopped"):
+            lines.append(kv("endless_stopped", True))
+        if phase.get("stalled"):
+            lines.append(
+                kv("endless_stalled_task", phase.get("stalled_task") or "-")
+            )
+        if phase.get("cost_stop"):
+            lines.append(kv("endless_cost_stop", True))
     if width is None:
         return lines
     wrapped: list[str] = []

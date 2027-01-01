@@ -28,7 +28,13 @@ from autopilot.cli.headless_summary import summarize_state_dir
 from autopilot.cli.main import ExitCode, main
 from autopilot.core.ledger import Ledger
 from autopilot.core.state import StateStore
-from autopilot.tui import VIEW_ORDER, load_projection, render_screen, render_view
+from autopilot.tui import (
+    VIEW_ORDER,
+    View,
+    load_projection,
+    render_screen,
+    render_view,
+)
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "sample-tasks.yaml"
 HAS_TEXTUAL = importlib.util.find_spec("textual") is not None
@@ -276,6 +282,60 @@ class TuiParityTests(unittest.TestCase):
             empty_summary = summarize_state_dir(state_dir)
             self.assertEqual(load_projection(state_dir).to_summary(), empty_summary)
             self.assertEqual(empty_summary["endless_phase"], {})
+
+    def test_endless_phase_visible_in_status_view(self):
+        # Regression: state.json carries the endless phase outcome, but the
+        # TUI Status view never rendered it, so the end reason and counts were
+        # invisible in the operator UI (only in the headless summary/ledger).
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            StateStore(state_dir).save(
+                {
+                    "repo": "<your-repo>",
+                    "branch": "experimental",
+                    "mode": "endless",
+                    "status": "completed",
+                    "running": False,
+                    "endless_phase": {
+                        "ran": True,
+                        "end_reason": "max_consecutive_failures",
+                        "rounds": 4,
+                        "failures": 7,
+                        "stopped": False,
+                    },
+                    "tasks": [],
+                }
+            )
+            projection = load_projection(state_dir)
+            text = render_view(View.STATUS, projection)
+            self.assertIn("endless_end_reason", text)
+            self.assertIn("max_consecutive_failures", text)
+            self.assertTrue(
+                any(
+                    "endless_rounds" in line and line.rstrip().endswith(": 4")
+                    for line in text.splitlines()
+                )
+            )
+            self.assertTrue(
+                any(
+                    "endless_failures" in line
+                    and line.rstrip().endswith(": 7")
+                    for line in text.splitlines()
+                )
+            )
+            # No phase persisted: the section must stay absent (no faux data).
+            StateStore(state_dir).save(
+                {
+                    "repo": "<your-repo>",
+                    "branch": "experimental",
+                    "mode": "endless",
+                    "status": "running",
+                    "running": True,
+                    "tasks": [],
+                }
+            )
+            plain = render_view(View.STATUS, load_projection(state_dir))
+            self.assertNotIn("endless_end_reason", plain)
 
     def test_restart_stalled_parity_after_control(self):
         with tempfile.TemporaryDirectory() as tmp:
