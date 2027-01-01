@@ -94,6 +94,7 @@ def _run_endless(
     progress_hooks=None,
     store_hook=None,
     state_dir: Path | None = None,
+    policy: Policy | None = None,
 ):
     mapping = {
         "version": 2,
@@ -146,7 +147,7 @@ def _run_endless(
         queue,
         store,
         ledger,
-        Policy(state_dir=state_dir),
+        policy or Policy(state_dir=state_dir),
         registry=registry,
         harness_factory=factory,
         progress_hooks=progress_hooks,
@@ -491,6 +492,43 @@ class EndlessPhaseTests(unittest.TestCase):
             self.assertEqual(state["status"], "stopped")
             self.assertEqual(state["stop_reason"], "operator endless stop")
             self.assertEqual(queue.get("endless-0001").state, TaskState.DONE)
+
+    def test_endless_cost_cap_persists_phase_summary(self):
+        # Regression: an early endless return on a per-task cost cap saved
+        # state.json before assigning _endless_summary, so persisted state
+        # lost the phase end reason/stats that the report and ledger carry.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            state_dir = root / "state"
+            capped = Policy(state_dir=state_dir, max_task_cost_usd=0.01)
+            _sup, report, _queue, store, ledger, _records, _reg = _run_endless(
+                root,
+                repos=[str(repo)],
+                behavior=lambda task, workspace: HarnessResult(
+                    completed=True,
+                    exit_code=0,
+                    cost_usd=0.5,
+                    changed_files=["work.txt"],
+                ),
+                max_consecutive_failures=5,
+                max_rounds=5,
+                policy=capped,
+                state_dir=state_dir,
+            )
+            self.assertEqual(report.outcome, RunOutcome.COST_STOPPED)
+            self.assertEqual(report.endless["end_reason"], "cost_cap")
+            end = [
+                event
+                for event in ledger.read_all()
+                if event["kind"] == "endless_phase_end"
+            ][-1]
+            self.assertEqual(end["reason"], "cost_cap")
+            state = json.loads(store.state_path.read_text(encoding="utf-8"))
+            self.assertEqual(state["status"], "cost_stopped")
+            self.assertEqual(state["endless_phase"]["end_reason"], "cost_cap")
+            self.assertEqual(state["endless_phase"]["rounds"], 1)
 
     def test_stop_after_boundary_ends_batch_before_endless_phase(self):
         with tempfile.TemporaryDirectory() as tmp:

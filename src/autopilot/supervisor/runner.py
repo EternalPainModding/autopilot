@@ -1357,12 +1357,6 @@ class Supervisor:
                     round=round_number,
                 )
                 self._stop_reason = f"cost_cap:{task.id}"
-                self._save(
-                    status="cost_stopped",
-                    current_task=None,
-                    running=False,
-                    stop_reason=self._stop_reason,
-                )
                 self._endless_summary = {
                     "ran": True,
                     "end_reason": "cost_cap",
@@ -1370,6 +1364,12 @@ class Supervisor:
                     "failures": total_failures,
                     "cost_stop": True,
                 }
+                self._save(
+                    status="cost_stopped",
+                    current_task=None,
+                    running=False,
+                    stop_reason=f"cost_cap:{task.id}",
+                )
                 return dict(self._endless_summary)
             except StopRequested as exc:
                 self._ledger(
@@ -1537,6 +1537,11 @@ class Supervisor:
                     "failures": total_failures,
                     "cost_stop": True,
                 }
+                self._save(
+                    status="cost_stopped",
+                    current_task=None,
+                    running=False,
+                )
                 return dict(self._endless_summary)
             if result == "stopped":
                 self._ledger(
