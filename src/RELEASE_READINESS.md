@@ -72,8 +72,9 @@ v0.2.1 addresses the P0/P1/P2/P3 findings:
 - **Verification quality:** verify commands are user-defined and may be
   incomplete; Autopilot does not sandbox untrusted repositories or agent
   output and does not replace human review.
-- **Operator UI:** the TUI is a read-only projection; there is no web UI and
-  no task editing from the TUI.
+- **Operator UI:** the TUI is a read-only projection plus policy-mediated
+  controls (STOP, cost brake, restart stalled); there is no web UI and no task
+  editing from the TUI.
 - **Platform support:** Linux/WSL2/containers are primary; Windows/macOS are
   limited and not part of the validated path.
 
@@ -122,9 +123,10 @@ v0.2.1 addresses the P0/P1/P2/P3 findings:
 | Fully terminal, no web/GUI/account | verified | Headless runner + read-only TUI. |
 | Independent second-user fresh-machine validation | **OPEN** | Not yet performed; public release remains gated on it. |
 
-## Private repository / tag note
+## Repository / tag note
 
-Version 0.2.1 is prepared on `main` in the private repository. No public
-release or public announcement should happen until an independent second user
-completes the documented quickstart with their own OpenCode/provider setup and
-reports either a first verified commit or an actionable blocker.
+Version 0.2.1 is prepared on `main` of the public repository (tags `v0.2` and
+`v0.2.1` exist). No public release announcement should happen until an
+independent second user completes the documented quickstart with their own
+OpenCode/provider setup and reports either a first verified commit or an
+actionable blocker.

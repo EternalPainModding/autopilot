@@ -58,11 +58,11 @@ Qwen, Solar) on the v0.2.0 codebase and GitHub page. Version bump to `0.2.1`.
 
 ## [0.2.0] — 2027-01-01
 
-Released as tag `v0.2` in the private repository. Release-readiness evidence is
-documented in `src/RELEASE_READINESS.md`; the independent second-user
-clean-machine validation remains open for a future public release (plan
-section 15, final DoD item). Version decision: final version `0.2.0` (package
-metadata and `autopilot.__version__`).
+Originally released as tag `v0.2` while the repository was private; the
+repository is now public. Release-readiness evidence is documented in
+`src/RELEASE_READINESS.md`; the independent second-user clean-machine validation
+remains open (plan section 15, final DoD item). Version decision: final version
+`0.2.0` (package metadata and `autopilot.__version__`).
 
 ### Added
 

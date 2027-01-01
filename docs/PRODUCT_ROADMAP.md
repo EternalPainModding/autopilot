@@ -4,8 +4,9 @@
 Forward-looking milestone scope for the Autopilot product. This file is the
 durable home for future milestones — recorded in the repo (persistent, in git,
 loadable as context), per project convention.
-Current-release status and evidence live in `src/RELEASE_READINESS.md`; the 0.2
-build spec is `docs/PRODUCT_PLAN.md`.
+Release notes live in `src/CHANGELOG.md`; internal current-release status and
+evidence live in `src/RELEASE_READINESS.md`. The 0.2 build spec is
+`docs/PRODUCT_PLAN.md`.
 
 ## 0.2.1 — current (review-fix release)
 
@@ -31,8 +32,8 @@ Terminal-first, provider-agnostic coding-agent orchestration:
 - DoD (plan §15): 11/12 items verified with evidence; the only open item is the
   independent second-user clean-machine validation (the human gate before a
   public release).
-- Version `0.2.0` (superseded by 0.2.1). Released as private tag `v0.2`;
-  public release pending second-user validation.
+- Version `0.2.0` (superseded by 0.2.1). Tagged `v0.2` in the public
+  repository; release announcement pending second-user validation.
 
 ## 0.3 — milestone (FUTURE; not current scope)
 
@@ -54,7 +55,7 @@ Terminal-first, provider-agnostic coding-agent orchestration:
   plugin contract with tests — so anyone can extend it.
 
 Status: **Ziel für die Zukunft** — recorded here (repo, persistent) instead of
-agent memory. Not scheduled; 0.2 ships first.
+agent memory. Not scheduled; 0.2.x ships first.
 
 ## Later / backlog
 

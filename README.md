@@ -29,8 +29,8 @@
 Autopilot is a self-hosted orchestration layer for coding agents. It works
 through a `tasks.yaml` list against your repository, gates every change on your
 verification commands, and commits only verified work on a task branch. Pushes
-follow explicit policy. Every run leaves a local state file and append-only
-ledger.
+follow explicit policy. Every real run (without `--dry-run`) leaves a local
+state file and append-only ledger.
 
 **Self-hosted and BYOK.** Your repository, keys, runtime, and stop button stay
 yours. No cloud account, no hosted control plane, no telemetry; secrets live in
@@ -67,8 +67,8 @@ the environment and are never written to config, state, or logs.
   incomplete; human review still matters.
 - Teams that need a full sandbox for untrusted repositories or forced
   cancellation of an in-flight agent process (STOP is cooperative).
-- Users who want a browser UI: the operator surface is a terminal TUI, and it
-  is a read-only projection of state/ledger.
+- Users who want a browser UI: the operator surface is a terminal TUI, a
+  read-only projection of state/ledger with policy-mediated controls.
 
 ## How it relates to OpenCode / Aider / OpenHands
 
@@ -104,7 +104,8 @@ the environment and are never written to config, state, or logs.
   model fallback chains, activity-based stall detection, graceful cooperative
   STOP, and a cost brake.
 - **Terminal-first TUI** — live queue, ledger, cost, provider status, and
-  health in one read-only view, with headless mode for cron and CI.
+  health in one read-only projection with policy-mediated controls (STOP, cost
+  brake, restart stalled), plus headless mode for cron and CI.
 - **Neutral supervision** — watchdog with `--check`, `--fix`, and `--loop`,
   local health endpoint, optional systemd user units, and redacted alerts.
 - **BYOK, env-only secrets** — provider and model profiles reference
@@ -151,10 +152,10 @@ OpenCode is the default real harness. It owns provider endpoints and auth in
 **its own config**; Autopilot only passes the model id from `tasks.yaml`.
 
 1. Install the OpenCode CLI using the official instructions:
-   <https://opencode.ai/docs/>. On Linux/WSL2 the documented curl installer is:
+   <https://opencode.ai/docs/>. On Linux/WSL2 the current curl installer is:
 
    ```bash
-   curl -fsSL https://opencode.ai/v2/install | bash
+   curl -fsSL https://opencode.ai/install | bash
    ```
 
 2. Connect one provider and choose one model in OpenCode. Run `opencode`, then
@@ -166,12 +167,12 @@ OpenCode is the default real harness. It owns provider endpoints and auth in
    ```jsonc
    {
      "$schema": "https://opencode.ai/config.json",
-     "model": "anthropic/claude-sonnet-5-5"
+     "model": "provider/model"
    }
    ```
 
-   Use the exact `provider/model` id that `/models` shows for your connected
-   provider.
+   Replace `provider/model` with the exact id that `/models` shows for your
+   connected provider.
 
 3. Confirm the CLI is on `PATH`:
 
@@ -194,7 +195,7 @@ version: 2
 defaults:
   repo: ~/code/my-app                # path to YOUR repository, not Autopilot
   branch: work/autopilot
-  model: anthropic/claude-sonnet-5-5 # the exact id from OpenCode in step 3
+  model: provider/model              # the exact id from OpenCode in step 3
   harness: opencode
   verify: true
 tasks:
@@ -230,7 +231,7 @@ Watch the append-only ledger in another terminal:
 tail -f "$AUTOPILOT_HOME/ledger.jsonl"
 ```
 
-Then open the read-only TUI:
+Then open the terminal operator view (TUI):
 
 <p align="center">
   <img src="docs/media/quickstart-tui.png" alt="Autopilot read-only terminal operator view" width="820">
@@ -242,7 +243,8 @@ Then open the read-only TUI:
 
 `run` claims tasks, runs OpenCode in your repository, verifies, and commits
 only verified work on the task branch. The TUI is a read-only projection of the
-same state and ledger; it does not execute tasks. Pushes are off by default; set
+same state and ledger plus policy-mediated controls (STOP, cost brake, restart
+stalled); it does not execute or edit tasks. Pushes are off by default; set
 `AUTOPILOT_ALLOW_PUSH=1` to allow them (never force-push). STOP is cooperative:
 `.venv/bin/autopilot stop --state-dir "$AUTOPILOT_HOME"` blocks new claims and
 marks queued tasks stopped; the active task runs to completion and can commit.
@@ -265,8 +267,9 @@ In v0.2.1 the optional provider registry (`providers.json`,
 `AUTOPILOT_PROVIDERS_CONFIG`) is validation/status metadata only. It does not
 configure provider access: OpenCode still owns endpoints and auth. Autopilot
 passes the model id plus an allowlisted environment that includes the provider
-env var names named by the registry (set the variable named by `api_key_env`,
-for example `PROVIDER_A_KEY`). See the
+env var names named by the registry. Setting the variable named by `api_key_env`
+(for example `PROVIDER_A_KEY`) only makes it available to the harness; it does
+not configure OpenCode's own provider auth. See the
 [quickstart](docs/PRODUCT_QUICKSTART.md) for the registry and model-profile
 JSON, TUI keys, supervision commands, recovery (`autopilot retry`), and the
 full task schema.
@@ -289,8 +292,10 @@ full task schema.
 - Provider endpoints/keys are configured in OpenCode, not managed by
   Autopilot. The provider registry is metadata/status and environment-var
   allowlisting.
-- The TUI is read-only; there is no web UI. Windows/macOS support is limited
-  (Linux/WSL2/containers are the primary target).
+- The TUI is a read-only projection with policy-mediated controls (STOP, cost
+  brake, restart stalled); there is no task editing or web UI.
+  Windows/macOS support is limited (Linux/WSL2/containers are the primary
+  target).
 - Real-provider end-to-end runs and an independent second-user clean-machine
   validation remain unvalidated; CI uses the stub and a fake OpenCode binary.
 
@@ -327,7 +332,11 @@ agent in this release. Clear the `STOP` file to allow new claims.
 - [Changelog](src/CHANGELOG.md) — release notes and version history.
 - [Contributing](CONTRIBUTING.md) and [Security](SECURITY.md).
 
-Internal engineering documents (not user-facing guides): `src/NOTES.md`,
+Source of truth: behavior is defined by the code; first-run steps, task schema,
+and TUI keys live in the Quickstart; supervision, configuration, recovery, and
+upgrade live in Operations; architecture and design boundaries live in the
+Product plan; release notes live in the Changelog. Internal engineering documents
+(not user-facing guides): `src/NOTES.md`,
 `src/RELEASE_READINESS.md`, `src/CLEAN_ENV_VERIFICATION.md`.
 
 ## License

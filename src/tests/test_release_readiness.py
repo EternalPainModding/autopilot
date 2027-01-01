@@ -177,7 +177,7 @@ class ReleaseMetadataTests(unittest.TestCase):
         )
         self.assertIn("Internal engineering document", text)
         self.assertIn("v0.2.1", text)
-        self.assertIn("private repository", text)
+        self.assertIn("public repository", text)
         self.assertIn("Known limitations", text)
         self.assertIn("Unvalidated paths", text)
         self.assertIn("Definition of Done", text)

@@ -3,8 +3,11 @@
 > **Internal engineering document.** Not a user-facing guide; see README.md and docs/PRODUCT_*.md.
 # R1 Scaffold Notes — Assumptions & Ambiguity Resolutions
 
-Historical engineering notes for the v0.2 rewrite rounds. Current release
-status lives in `src/RELEASE_READINESS.md` and `src/CHANGELOG.md`.
+Historical engineering notes for the v0.2 rewrite rounds. Each round records
+the state and assumptions at the time it was written (including test counts and
+then-current repository visibility such as "private repository"); do not treat
+those statements as current documentation. Current release status lives in
+`src/RELEASE_READINESS.md` and `src/CHANGELOG.md`.
 
 Scope: clean-room skeleton under `src/` per `docs/PRODUCT_PLAN.md` (sections
 3, 4, 5, 6, 12, 13, 15). No legacy modules are imported.

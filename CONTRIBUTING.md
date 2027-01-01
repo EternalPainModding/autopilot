@@ -1,8 +1,8 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 # Contributing to Autopilot
 
-Thanks for helping improve Autopilot. This repository is currently a private
-project; open changes against `main` and keep the scope focused.
+Thanks for helping improve Autopilot. This is an open-source project; open
+changes against `main` and keep the scope focused.
 
 ## Development setup
 

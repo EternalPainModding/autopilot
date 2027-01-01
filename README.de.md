@@ -29,8 +29,8 @@
 Autopilot ist eine selbst gehostete Orchestrierungsschicht für Coding-Agenten.
 Es arbeitet eine `tasks.yaml`-Liste gegen dein Repository ab, prüft jede
 Änderung mit deinen Verify-Befehlen und committet nur verifizierte Arbeit auf
-einem Task-Branch. Pushes folgen expliziter Policy. Jeder Lauf hinterlässt
-einen lokalen State und ein Append-only-Ledger.
+einem Task-Branch. Pushes folgen expliziter Policy. Jeder echte Lauf (ohne
+`--dry-run`) hinterlässt einen lokalen State und ein Append-only-Ledger.
 
 **Self-hosted und BYOK.** Dein Repository, deine Keys, deine Runtime und dein
 Stop-Knopf bleiben bei dir. Kein Cloud-Konto, keine gehostete Control Plane,
@@ -71,8 +71,9 @@ State oder Logs geschrieben.
 - Teams, die eine vollständige Sandbox für nicht vertrauenswürdige
   Repositories oder ein erzwungenes Abbrechen eines laufenden Agenten
   benötigen (STOP ist kooperativ).
-- Wer eine Browser-UI will: Die Bedienoberfläche ist ein Terminal-TUI und eine
-  schreibgeschützte Projektion von State/Ledger.
+- Wer eine Browser-UI will: Die Bedienoberfläche ist ein Terminal-TUI, eine
+  schreibgeschützte Projektion von State/Ledger mit policy-vermittelten
+  Controls.
 
 ## Verhältnis zu OpenCode / Aider / OpenHands
 
@@ -109,7 +110,9 @@ State oder Logs geschrieben.
   gemeldeter Kosten, Modell-Fallback-Ketten, aktivitätsbasierte
   Stall-Erkennung, kooperativer STOP und Kostenbremse.
 - **Terminal-first TUI** — Queue, Ledger, Kosten, Provider-Status und Health in
-  einer schreibgeschützten Ansicht, plus Headless-Modus für Cron und CI.
+  einer schreibgeschützten Projektion mit policy-vermittelten Controls (STOP,
+  Kostenbremse, gestoppten Task neu starten), plus Headless-Modus für Cron und
+  CI.
 - **Neutrale Supervision** — Watchdog mit `--check`, `--fix` und `--loop`,
   lokaler Health-Endpoint, optionale systemd-User-Units und redigierte Alerts.
 - **BYOK, Secrets nur in Env** — Provider- und Modellprofile referenzieren
@@ -158,11 +161,11 @@ und Auth in **seiner eigenen** Config; Autopilot übergibt nur die Modell-ID aus
 `tasks.yaml`.
 
 1. Installiere die OpenCode-CLI nach der offiziellen Anleitung:
-   <https://opencode.ai/docs/>. Unter Linux/WSL2 ist der dokumentierte
+   <https://opencode.ai/docs/>. Unter Linux/WSL2 ist der aktuelle
    Curl-Installer:
 
    ```bash
-   curl -fsSL https://opencode.ai/v2/install | bash
+   curl -fsSL https://opencode.ai/install | bash
    ```
 
 2. Verbinde einen Provider und wähle ein Modell in OpenCode. Starte `opencode`,
@@ -174,12 +177,12 @@ und Auth in **seiner eigenen** Config; Autopilot übergibt nur die Modell-ID aus
    ```jsonc
    {
      "$schema": "https://opencode.ai/config.json",
-     "model": "anthropic/claude-sonnet-5-5"
+     "model": "provider/model"
    }
    ```
 
-   Nutze die exakte `provider/model`-ID, die `/models` für deinen verbundenen
-   Provider zeigt.
+   Ersetze `provider/model` durch die exakte ID, die `/models` für deinen
+   verbundenen Provider zeigt.
 
 3. Bestätige, dass die CLI im `PATH` liegt:
 
@@ -203,7 +206,7 @@ version: 2
 defaults:
   repo: ~/code/my-app                # Pfad zu DEINEM Repository, nicht Autopilot
   branch: work/autopilot
-  model: anthropic/claude-sonnet-5-5 # die exakte ID aus OpenCode in Schritt 3
+  model: provider/model              # die exakte ID aus OpenCode in Schritt 3
   harness: opencode
   verify: true
 tasks:
@@ -239,7 +242,7 @@ Beobachte das Append-only-Ledger in einem anderen Terminal:
 tail -f "$AUTOPILOT_HOME/ledger.jsonl"
 ```
 
-Danach das schreibgeschützte TUI öffnen:
+Danach die Terminal-Bedienansicht (TUI) öffnen:
 
 <p align="center">
   <img src="docs/media/quickstart-tui.png" alt="Schreibgeschützte Autopilot-Terminal-Ansicht" width="820">
@@ -251,8 +254,9 @@ Danach das schreibgeschützte TUI öffnen:
 
 `run` übernimmt Tasks, startet OpenCode in deinem Repository, prüft und
 committet nur verifizierte Arbeit auf dem Task-Branch. Das TUI ist eine
-schreibgeschützte Projektion desselben States und Ledgers; es führt keine Tasks
-aus. Pushes sind
+schreibgeschützte Projektion desselben States und Ledgers plus
+policy-vermittelte Controls (STOP, Kostenbremse, gestoppten Task neu starten);
+es führt keine Tasks aus und bearbeitet keine Tasks. Pushes sind
 standardmäßig aus; `AUTOPILOT_ALLOW_PUSH=1` erlaubt sie (nie Force-Push). STOP
 ist kooperativ: `.venv/bin/autopilot stop --state-dir "$AUTOPILOT_HOME"`
 blockiert neue Claims und markiert wartende Tasks als `stopped`; der aktive
@@ -276,10 +280,11 @@ In v0.2.1 ist die optionale Provider-Registry (`providers.json`,
 `AUTOPILOT_PROVIDERS_CONFIG`) nur Validierungs-/Status-Metadaten. Sie
 konfiguriert keinen Provider-Zugang: OpenCode besitzt weiterhin Endpoints und
 Auth. Autopilot übergibt die Modell-ID plus eine Allowlist-Umgebung, die die
-Provider-Env-Namen aus deiner Registry enthält (setze die von `api_key_env`
-benannte Variable, z. B. `PROVIDER_A_KEY`). TUI-Tasten,
-Supervisionsbefehle, Recovery (`autopilot retry`) und das vollständige
-Task-Schema stehen im [Quickstart](docs/PRODUCT_QUICKSTART.md).
+Provider-Env-Namen aus deiner Registry enthält. Die von `api_key_env` benannte
+Variable (z. B. `PROVIDER_A_KEY`) zu setzen macht sie nur für den Harness
+verfügbar; sie konfiguriert nicht die Provider-Auth von OpenCode selbst.
+TUI-Tasten, Supervisionsbefehle, Recovery (`autopilot retry`) und das
+vollständige Task-Schema stehen im [Quickstart](docs/PRODUCT_QUICKSTART.md).
 
 ## Grenzen, Exit-Codes und STOP-Semantik
 
@@ -299,8 +304,10 @@ Task-Schema stehen im [Quickstart](docs/PRODUCT_QUICKSTART.md).
 - Provider-Endpoints/Keys werden in OpenCode konfiguriert, nicht von Autopilot
   verwaltet. Die Provider-Registry ist Metadaten/Status und
   Env-Allowlisting.
-- Das TUI ist schreibgeschützt; es gibt keine Web-UI. Windows/macOS werden nur
-  eingeschränkt unterstützt (Linux/WSL2/Container sind das Hauptziel).
+- Das TUI ist eine schreibgeschützte Projektion mit policy-vermittelten
+  Controls (STOP, Kostenbremse, gestoppten Task neu starten); es gibt keine
+  Task-Bearbeitung und keine Web-UI. Windows/macOS werden nur eingeschränkt
+  unterstützt (Linux/WSL2/Container sind das Hauptziel).
 - Echte Provider-End-to-End-Läufe und eine unabhängige
   Zweitnutzer-Validierung auf einer frischen Maschine stehen noch aus; CI
   nutzt den Stub und ein Fake-OpenCode-Binary.
@@ -339,8 +346,12 @@ die `STOP`-Datei, um neue Claims zu erlauben.
 - [Changelog](src/CHANGELOG.md) — Release Notes und Versionshistorie.
 - [Contributing](CONTRIBUTING.md) und [Security](SECURITY.md).
 
-Interne Engineering-Dokumente (keine Nutzer-Guides): `src/NOTES.md`,
-`src/RELEASE_READINESS.md`, `src/CLEAN_ENV_VERIFICATION.md`.
+Single Source of Truth: das Verhalten ist durch den Code definiert; erste
+Schritte, Task-Schema und TUI-Tasten stehen im Quickstart; Supervision,
+Konfiguration, Recovery und Upgrade in Operations; Architektur und
+Design-Grenzen im Produktplan; Release Notes im Changelog. Interne Engineering-Dokumente
+(keine Nutzer-Guides): `src/NOTES.md`, `src/RELEASE_READINESS.md`,
+`src/CLEAN_ENV_VERIFICATION.md`.
 
 ## Lizenz
 

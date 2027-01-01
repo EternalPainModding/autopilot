@@ -7,6 +7,11 @@ Date: 2027-01-01
 Result: **PASS** (all steps exit 0; simulated crash recovered; uninstall clean
 and state preserved).
 
+> **Historical scope:** the clean-environment procedure below was executed for
+> v0.2.0 (the install output recorded `autopilot-0.2.0`). The current release is
+> v0.2.1; its validation evidence is in `src/RELEASE_READINESS.md` (386-test
+> suite and 15-step gate).
+
 ## Environment
 
 - Container runtime check: `docker info` exited `1` (no daemon available) and
@@ -106,7 +111,7 @@ test -f "$AUTOPILOT_HOME/ledger.jsonl"
 | Step | Exit code | Observed result |
 |------|-----------|-----------------|
 | Runtime availability | `docker info` = 1; `podman` absent | Container-equivalent isolated dir + fresh venv used |
-| 1. `src/install.sh` (fresh venv + lock + systemd) | `0` | Created `.venv`; installed `pyyaml==6.0.4`, `textual==8.2.8` and 8 transitives from `src/requirements.lock` with `--require-hashes`; installed editable `autopilot-0.2.0` with `--no-deps`; rendered `autopilot.service`, `autopilot-watchdog.service`, `autopilot-watchdog.timer`; created `$AUTOPILOT_HOME/logs`; printed `post-install check ok` and `Done. Secrets/config were never touched.` |
+| 1. `src/install.sh` (fresh venv + lock + systemd) | `0` | Created `.venv`; installed `pyyaml==6.0.4`, `textual==8.2.8` and 8 transitives from `src/requirements.lock` with `--require-hashes`; installed editable `autopilot-0.2.0` (the version at the time of this run) with `--no-deps`; rendered `autopilot.service`, `autopilot-watchdog.service`, `autopilot-watchdog.timer`; created `$AUTOPILOT_HOME/logs`; printed `post-install check ok` and `Done. Secrets/config were never touched.` |
 | 2. `bin/autopilot-check` | `0` | All 15 steps `OK` (`import`, `lockfile`, `supervision-config`, `unit`, `cli-help`, `cli-dryrun`, `cli-run`, `state-assert`, `watchdog-check`, `health-endpoint`, `check-list`, `check-only`, `console-bin`, `tui-snap`, `install-dryrun`); printed `GATE: ALL GREEN` |
 | 3. First dry-run | `0` | Printed `tasks=3 file=src/tests/fixtures/sample-tasks.yaml mode=dry-run`, `stop_after=t3`, `t1: ready`, `t2: pending`, `t3: pending` |
 | 4. Live supervisor + `watchdog --check` | `0` | `watchdog action=check health=running healthy=True stopped=False issues=- detail=task active: t1` |
@@ -119,11 +124,11 @@ test -f "$AUTOPILOT_HOME/ledger.jsonl"
 - `bin/autopilot-check` on the working checkout: `GATE: ALL GREEN` (all 15
   steps including `lockfile`, `supervision-config`, and product-path
   `console-bin`/`tui-snap`).
-- `PYTHONPATH=src python3 -m unittest discover -s src/tests`: 211 tests,
-  `OK` (8 explicit skips for optional Textual tests on the system interpreter
+- `PYTHONPATH=src python3 -m unittest discover -s src/tests`: 386 tests,
+  `OK` (21 explicit skips for optional Textual tests on the system interpreter
   without Textual; the full `.venv` run executes them and also passes).
 - `PYTHONPATH=src .venv/bin/python -m unittest discover -s src/tests`:
-  211 tests, `OK` (zero failures/errors/skips with pinned Textual installed).
+  386 tests, `OK` (zero failures/errors/skips with pinned Textual installed).
 - `src/install.sh --dry-run` verified CLI without creating venv/state; unit
   tests cover uninstall preserving state and STOP files.
 - R7 clean-env smoke (working checkout, placeholder state fixture):

@@ -57,12 +57,13 @@ export AUTOPILOT_HOME="$PWD/.autopilot-state"   # writable state dir
   message; `autopilot run` with no tasks file is also exit `2` (cron safety).
 - Optional flags: `--venv DIR`, `--home DIR`, `--tasks FILE`,
   `--with-systemd`, `--unit-dir DIR`.
-- Provider access is environment-only: set `PROVIDER_A_KEY` (or the name named
-  by your provider config) and point `AUTOPILOT_PROVIDERS_CONFIG` at your
-  provider registry JSON; optionally `AUTOPILOT_MODEL_PROFILES`. Provider and
-  profile files are metadata/status only: OpenCode owns the actual provider
-  endpoint/auth config; Autopilot passes only the model id plus an allowlisted
-  environment (including provider env names from the registry).
+- Provider metadata is environment-only: point `AUTOPILOT_PROVIDERS_CONFIG` at
+  your provider registry JSON and optionally `AUTOPILOT_MODEL_PROFILES` at your
+  model profiles JSON; set `PROVIDER_A_KEY` (or the name named by your provider
+  config) only if your harness expects it. Provider and profile files are
+  metadata/status only: OpenCode owns the actual provider endpoint/auth config;
+  Autopilot passes only the model id plus an allowlisted environment (including
+  provider env names from the registry).
 - Manual install alternative: `python3 -m venv .venv`,
   `.venv/bin/python -m pip install --require-hashes -r src/requirements.lock`,
   `.venv/bin/python -m pip install --no-deps -e .`.
@@ -146,7 +147,12 @@ bin/autopilot-check                  # or: autopilot check --root .
   secrets; provider/profile config references env var names (`api_key_env`,
   `{env:NAME}`). Redaction applies to logs, ledger, alerts, errors, and TUI.
 - **Docs:** English. `README.de.md` is the German translation; keep it in sync
-  when changing `README.md`. Product docs live under `docs/`.
+  when changing `README.md` (including the language switcher). User docs live
+  under `docs/`; `src/NOTES.md`, `src/RELEASE_READINESS.md`, and
+  `src/CLEAN_ENV_VERIFICATION.md` are internal and must not be linked from
+  user-facing guides. Source of truth: Quickstart for first-run/task schema/TUI
+  keys, Operations for supervision/config/recovery, Plan for architecture,
+  Changelog for release notes.
 - **Commits:** conventional-commit style, e.g. `feat(scope): ...`,
   `fix(scope): ...`, `docs: ...`.
 - **Verification before finishing:** syntax-check touched files, run the unit
@@ -169,7 +175,8 @@ bin/autopilot-check                  # or: autopilot check --root .
   directory even inside the repo. The actual branch is re-checked before
   commit/push; push failures are non-success (exit `1`).
 - **Health bind:** defaults to `127.0.0.1:18765` (not a common dev/proxy port).
-  Override only explicitly via `--host`/`--port` or
+  Override only explicitly via `--host`/`--port`, the supervision config
+  (`health.host`/`health.port`), or
   `AUTOPILOT_HEALTH_HOST`/`AUTOPILOT_HEALTH_PORT`.
 - **STOP:** cooperative — blocks new claims, atomically marks queued tasks
   stopped, and the active task runs to completion and can commit. The watchdog

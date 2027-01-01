@@ -52,10 +52,10 @@ OpenCode is the default real harness and owns provider endpoints and auth in
 its own config. Autopilot only passes the selected model id.
 
 Install OpenCode using the official instructions (<https://opencode.ai/docs/>);
-on Linux/WSL2 the documented curl installer is:
+on Linux/WSL2 the current curl installer is:
 
 ```bash
-curl -fsSL https://opencode.ai/v2/install | bash
+curl -fsSL https://opencode.ai/install | bash
 opencode --version
 ```
 
@@ -67,11 +67,11 @@ add it to `~/.config/opencode/opencode.json`:
 ```jsonc
 {
   "$schema": "https://opencode.ai/config.json",
-  "model": "anthropic/claude-sonnet-5-5"
+  "model": "provider/model"
 }
 ```
 
-Use the exact `provider/model` id shown by `/models`. If `opencode` is not on
+Replace `provider/model` with the exact id shown by `/models`. If `opencode` is not on
 `PATH`, set `AUTOPILOT_OPENCODE_BIN` to its absolute path. A real run with a
 missing harness binary exits `2` with an actionable message.
 
@@ -86,7 +86,7 @@ version: 2
 defaults:
   repo: ~/code/my-app                # path to YOUR repository, not Autopilot
   branch: work/autopilot
-  model: anthropic/claude-sonnet-5-5 # the exact id from OpenCode in step 3
+  model: provider/model              # the exact id from OpenCode in step 3
   harness: opencode
   verify: true
 tasks:
@@ -116,7 +116,7 @@ version: 2
 defaults:
   repo: ~/code/my-app
   branch: work/autopilot
-  model: anthropic/claude-sonnet-5-5
+  model: provider/model
   harness: opencode
   verify: true
   commit_required: true
@@ -161,9 +161,11 @@ Key fields:
   or `AUTOPILOT_REQUIRE_VERIFY=0`).
 - `verify`, `commit_required` — policy switches. A missing required commit is
   distinct from a verification failure.
-- `harness` — `opencode` (default real harness), `stub` (deterministic
-  smoke/test adapter), or a harness extension adapter name. There is no
-  `prime-agent` adapter.
+- `harness` — `opencode` (default real harness) or `stub` (deterministic
+  smoke/test adapter). Other names are configuration errors. Adding another
+  harness requires implementing the adapter interface in
+  `src/autopilot/harness/` and registering it in `harness/factory.py`; there is
+  no runtime plugin loader and no `prime-agent` adapter.
 - `stop_after` — boundary task id; after that task reaches a terminal state the
   batch ends cleanly before any endless phase.
 - `stall_seconds` — activity-window length (not a total runtime limit; `0`
@@ -172,7 +174,8 @@ Key fields:
 - `lease_seconds` — lease expiry for crash/stale-lease recovery.
 - `endless` — optional block with `enabled`, `model`, `repos`,
   `max_consecutive_failures`, `sleep_seconds`, `themes`,
-  `snapshot_before_start`, `check_progress`, `max_rounds`.
+  `snapshot_before_start`, `check_progress`, `max_rounds`, and optional
+  `harness`, `verify_commands`, `commit_required`, `verify`, `retries`.
 
 Git safety: commits are created on the task branch and stage only paths
 changed/created by the task; pre-existing dirty/untracked files are left
@@ -189,7 +192,8 @@ failed push makes the run exit `1`.
 
 `autopilot run` is the runner: it claims tasks, runs OpenCode, verifies,
 commits verified work on the task branch, and writes state and ledger. The TUI
-is a read-only projection of the same state/ledger; it does not execute tasks.
+is a read-only projection of the same state/ledger plus policy-mediated
+controls; it does not execute or edit tasks.
 STOP is cooperative: `.venv/bin/autopilot stop` (or TUI `s`) marks queued tasks
 stopped and the active task runs to completion and can commit.
 
@@ -232,8 +236,10 @@ export AUTOPILOT_PROVIDERS_CONFIG="$PWD/providers.json"
 export AUTOPILOT_MODEL_PROFILES="$PWD/model_profiles.json"
 ```
 
-Set the variable named by `api_key_env` (for example `PROVIDER_A_KEY`) in your
-environment.
+If your registry entry names one, set the variable named by `api_key_env` (for
+example `PROVIDER_A_KEY`) in your environment. Autopilot only forwards that
+variable to the harness; it does not use it to configure OpenCode's provider
+access.
 
 ```json
 {
@@ -249,8 +255,9 @@ environment.
 }
 ```
 
-Optionally point `AUTOPILOT_MODEL_PROFILES` at a model profiles JSON. Every
-profile requires `source` attribution; unknown keys and unscoped
+Optionally point `AUTOPILOT_MODEL_PROFILES` (or `--model-profiles`) at a model
+profiles JSON; there is no implicit `config/model_profiles.json` auto-load.
+Every profile requires `source` attribution; unknown keys and unscoped
 `chat_template_kwargs` are configuration errors:
 
 ```json
@@ -268,9 +275,10 @@ profile requires `source` attribution; unknown keys and unscoped
 ```
 
 For a local OpenAI-compatible server, use its URL and omit `api_key_env` (the
-provider status becomes `no_key_required`). No provider is hard-coded as the
-default. Resolved `{env:NAME}` values are never persisted into `state.json` or
-the ledger.
+provider status becomes `no_key_required`). Remember that this registry is
+metadata/status only; OpenCode's own configuration must point at the server.
+No provider is hard-coded as the default. Resolved `{env:NAME}` values are
+never persisted into `state.json` or the ledger.
 
 ## 8. Terminal operator view (TUI)
 
@@ -280,11 +288,12 @@ the ledger.
 
 Views: `1` Batch/Queue, `2` Live Ledger, `3` Run & Cost, `4` Provider Status,
 `5` Status. `Tab`/`Shift-Tab` cycles; `j`/`k`/arrows move; `Enter` opens detail;
-`Esc` backs out; `?` toggles help; `q` quits. Controls: `s` cooperative STOP,
-`b` emergency cost brake, `r` requeue a stalled task. Every control goes
-through the same policy engine as the CLI. STOP is cooperative: the active
-task runs to completion and can commit; queued tasks are marked stopped. No
-web server or GUI is required.
+`Esc` backs out; `?` toggles help; `q` quits. The TUI is a read-only projection
+plus policy-mediated controls: `s` cooperative STOP, `b` emergency cost brake,
+`r` requeue a stalled task. Every control goes through the same policy engine
+as the CLI; there is no task editing. STOP is cooperative: the active task runs
+to completion and can commit; queued tasks are marked stopped. No web server or
+GUI is required.
 
 For non-interactive environments:
 

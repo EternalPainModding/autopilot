@@ -9,9 +9,8 @@
 
 ## Reporting a vulnerability
 
-This is a private repository. Report security issues privately to the
-repository owner (for example via a GitHub security advisory or direct
-message), not in a public issue. Include:
+Report security issues privately to the repository owner (for example via a
+GitHub security advisory or direct message), not in a public issue. Include:
 
 - affected version and component,
 - reproduction steps or a proof of concept,

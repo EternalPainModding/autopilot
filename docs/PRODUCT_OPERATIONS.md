@@ -6,8 +6,8 @@ configuration, gate usage, recovery, upgrade, and uninstall.
 
 ## State layout
 
-Set `AUTOPILOT_HOME` (or pass `--state-dir` / `--home`) to a writable directory.
-It contains:
+Set `AUTOPILOT_HOME`, or pass `--state-dir` to CLI commands (the installer's
+equivalent flag is `--home`), to a writable directory. It contains:
 
 - `state.json` — derived current view (status, tasks, leases, cost summary,
   STOP reason, provider/profile projections with `{env:NAME}` placeholders
@@ -16,9 +16,11 @@ It contains:
   results, commits, costs, stops, watchdog events). Secrets are redacted.
 - `STOP` — STOP sentinel with an optional reason.
 - `supervisor.pid`, `supervisor.lock` — PID-safe leader identity and flock.
+- `watchdog.lock` — serializes watchdog `--fix` runs.
 - `alerts.jsonl`, `alerts-state.json` — alert delivery log and dedupe state.
 - `watchdog-state.json` — bounded restart failure state.
-- `logs/watchdog.log`, `logs/supervisor.log` — logs.
+- `logs/watchdog.log` — watchdog log; the systemd service also appends
+  supervisor output to `logs/supervisor.log`.
 
 `state.json` writes are atomic; corrupt state is preserved as
 `state.json.corrupt*` and quarantined instead of trusted. `ledger.jsonl` is the
@@ -52,8 +54,9 @@ bin/autopilot-watchdog.sh --loop 300 --state-dir "$AUTOPILOT_HOME" \
   an explicit argument it uses `watchdog.interval_seconds` from the central
   supervision config. Tests can bound it with `--iterations`.
 
-Useful flags: `--tasks`, `--log-file`, `--startup-wait`, `--max-failures`,
-`--json`. Environment: `AUTOPILOT_TASKS`, `AUTOPILOT_WATCHDOG_LOG`,
+Useful flags: `--state-dir`, `--tasks`, `--supervision-config`, `--log-file`,
+`--startup-wait`, `--max-failures`, `--interval`, `--iterations`, `--json`.
+Environment: `AUTOPILOT_TASKS`, `AUTOPILOT_WATCHDOG_LOG`,
 `AUTOPILOT_WATCHDOG_MAX_FAILURES`.
 
 ### systemd user units
@@ -107,7 +110,7 @@ and the configured endpoint/dedupe window.
 
 ### Alerting
 
-Alerts dedupe by incident key (`timestamp|event`) inside the configurable
+Alerts dedupe by dedupe key (`timestamp|event`) inside the configurable
 `alerts.dedupe_window_seconds` window (default 300; older keys expire),
 rate-limit per minute (`alerts.max_per_minute` / `AUTOPILOT_ALERT_MAX_PER_MINUTE`,
 default 120), and redact message/data before delivery. Events include `stall`,
@@ -138,7 +141,7 @@ repository `config/supervision.json` > built-in defaults.
 | `watchdog` | `interval_seconds`, `startup_wait_seconds`, `max_consecutive_failures`, `log_file` | watchdog `--loop`/`--fix`, systemd timer render |
 | `health` | `host`, `port` (default `127.0.0.1:18765`) | `autopilot health --serve`, TUI status |
 | `alerts` | `dedupe_window_seconds`, `max_per_minute`, `stdout`, `log_file`, `webhook`, `command`, timeouts | alert manager, TUI status |
-| `tui` | `banner` (default false) | TUI banner default |
+| `tui` | `banner`, `high_contrast`, `ascii` (all default false) | TUI defaults |
 
 Unknown keys, malformed types/ranges, or unresolved `{env:NAME}` placeholders
 are configuration errors. The release gate step `supervision-config` validates
@@ -164,10 +167,10 @@ file per process.
 - `AUTOPILOT_PROVIDERS_CONFIG` — provider registry JSON path. Each provider
   entry names `name`, `base_url`, `api_key_env` (environment variable name,
   never the key value), optional `headers_env`, `default_model_profile`,
-  `capabilities`, `timeout_s`, and notes. Inline secret fields are rejected.
-  `{env:NAME}` placeholders resolve at load time; missing variables are config
-  errors. Resolved values are not written to `state.json`; the state projection
-  keeps the placeholder text.
+  `capabilities`, `timeout_s`, and `compatibility_notes`. Inline secret fields
+  are rejected. `{env:NAME}` placeholders resolve at load time; missing
+  variables are config errors. Resolved values are not written to `state.json`;
+  the state projection keeps the placeholder text.
 - `AUTOPILOT_MODEL_PROFILES` — model profiles JSON path. Profiles carry `model`,
   required `source` attribution, optional `provider`, `params`, `fallback`, and
   scoped `chat_template_kwargs` (only on scoped/variant profiles). Resolved
@@ -177,8 +180,9 @@ file per process.
   metadata/status and environment-variable allowlisting; Autopilot passes only
   the selected model id to the harness plus a minimal allowlisted environment
   containing standard process variables, `OPENCODE_*` variables, and the
-  provider env var names named by the registry. Unrelated process secrets are
-  not forwarded.
+  provider env var names named by the registry. Setting an `api_key_env`
+  variable only makes it available to the harness; it does not configure
+  OpenCode's own auth. Unrelated process secrets are not forwarded.
 - Model selection: task `model` and comma-separated `fallback_model`, plus
   profile `fallback`; deduplicated in order. Fallback only for classified
   transient failures; auth/config failures fail fast.
@@ -189,9 +193,12 @@ file per process.
   deterministic tests. `AUTOPILOT_OPENCODE_BIN` overrides the harness binary
   path. `autopilot run` preflights the binary and returns exit `2` with an
   actionable message when it is missing.
-- There is no `prime-agent` adapter. A new harness implements the adapter
-  contract (start, events, status, cost, diff, result, cancel,
-  activity/process-group reporting) and does not change queue logic.
+- Only `opencode` and `stub` are built in; other harness names are
+  configuration errors. There is no `prime-agent` adapter and no runtime plugin
+  loader. A new harness implements the adapter contract (start, events, status,
+  cost, diff, result, cancel, activity/process-group reporting) in
+  `src/autopilot/harness/` and is registered in `harness/factory.py`; it does
+  not change queue logic.
 
 ### Git safety
 
@@ -210,6 +217,10 @@ file per process.
 - `autopilot --version`, `autopilot run`, `autopilot tui`, `autopilot stop`,
   `autopilot cost-brake`, `autopilot restart-stalled`, `autopilot retry`,
   `autopilot health`, `autopilot check`.
+- `autopilot run` flags: `--tasks`, `--state-dir`, `--dry-run`, `--max-tasks`,
+  `--providers-config`, `--model-profiles`, `--rebuild-state`, `--harness`.
+- `autopilot tui` flags: `--state-dir`, `--supervision-config`, `--banner`,
+  `--export-snapshot`, `--view {queue,ledger,cost,providers,status}`.
 - `autopilot run` with no tasks file (no `--tasks` and no `./tasks.yaml`)
   exits `2` instead of succeeding silently, so cron jobs see the misconfig.
 - `autopilot stop` updates queued task states atomically under the state lock;
@@ -217,7 +228,10 @@ file per process.
 - `autopilot retry` explicitly requeues `blocked`/`failed` tasks to `ready`
   (optional `--task ID`; refuses while STOP is active).
 - `AUTOPILOT_TUI_BANNER=1` enables the optional ASCII header banner (off by
-  default); `--banner` does the same per launch.
+  default); `--banner` does the same per launch. Display defaults come from the
+  supervision config `tui` section (`banner`, `high_contrast`, `ascii`);
+  `AUTOPILOT_TUI_HIGH_CONTRAST=1` and `AUTOPILOT_TUI_ASCII=1` override them,
+  and `AUTOPILOT_TUI_MONOCHROME=1` (or `NO_COLOR`) forces monochrome output.
 
 ## Release gate
 
