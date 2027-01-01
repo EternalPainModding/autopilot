@@ -61,13 +61,20 @@ class PushResult:
 
 
 def _git(
-    workspace: Path, *args: str, timeout_s: float | None = None
+    workspace: Path,
+    *args: str,
+    timeout_s: float | None = None,
+    literal_pathspecs: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     argv = ["git", *args]
     timeout = GIT_TIMEOUT_S if timeout_s is None else float(timeout_s)
     env = dict(os.environ)
     # Never let git block on an interactive terminal/credential prompt.
     env["GIT_TERMINAL_PROMPT"] = "0"
+    if literal_pathspecs:
+        # A produced path may legitimately start with ":"; git interprets it as
+        # pathspec magic otherwise.
+        env["GIT_LITERAL_PATHSPECS"] = "1"
     if subprocess.run is not _ORIGINAL_SUBPROCESS_RUN:
         # Keep callers/tests that intercept subprocess.run working while still
         # enforcing the timeout contract.
@@ -267,12 +274,58 @@ def ensure_task_branch(
     return BranchResult(ok=True, branch=requested, created=created)
 
 
+def _tracks_file_modes(workspace: Path) -> bool:
+    """Whether this git records the executable bit (core.fileMode)."""
+    completed = _git(workspace, "config", "--get", "core.fileMode")
+    value = (completed.stdout or "").strip()
+    if completed.returncode != 0 or not value:
+        # unset: enabled by default on POSIX, disabled on Windows.
+        return os.name != "nt"
+    return value.lower() not in {"false", "0", "no", "off"}
+
+
+def _mode_deltas(workspace: Path) -> dict[str, str]:
+    """Tracked paths whose working-tree mode differs from the index.
+
+    ``git status``'s porcelain output does not expose modes, and the content
+    fingerprint used to hide chmod-only task work. Geometry here comes from
+    ``git diff --raw`` so the marker reflects exactly what git will commit.
+    """
+    completed = _git(workspace, "diff", "--raw", "-z")
+    if completed.returncode != 0:
+        return {}
+    tokens = (completed.stdout or "").split("\0")
+    deltas: dict[str, str] = {}
+    index = 0
+    while index < len(tokens):
+        header = tokens[index]
+        index += 1
+        if not header.startswith(":"):
+            continue
+        parts = header[1:].split(" ")
+        if len(parts) < 5:
+            continue
+        old_mode, new_mode, _old_sha, _new_sha, status = parts[:5]
+        path = tokens[index] if index < len(tokens) else ""
+        index += 1
+        if status[0] in {"R", "C"} and index < len(tokens):
+            index += 1  # -z puts the source path after the destination
+        if old_mode != new_mode:
+            deltas[path] = f"{old_mode}->{new_mode}"
+    return deltas
+
+
 def _dirty_fingerprints(workspace: Path) -> dict[str, str]:
-    """Snapshot dirty/untracked paths with a content fingerprint each."""
+    """Snapshot dirty/untracked paths with a content fingerprint each.
+
+    Fingerprints include mode deltas when git tracks them so a chmod-only task
+    change (including on an already-dirty file) is not mistaken for no work.
+    """
     workspace = Path(workspace)
     completed = _git(workspace, "status", "--porcelain=v1", "-z", "-uall")
     if completed.returncode != 0:
         return {}
+    track_modes = _tracks_file_modes(workspace)
     raw = completed.stdout or ""
     tokens = raw.split("\0")
     entries: dict[str, str] = {}
@@ -304,9 +357,21 @@ def _dirty_fingerprints(workspace: Path) -> dict[str, str]:
                 fingerprint += ":exists"
             else:
                 fingerprint += ":missing"
+            if status == "??" and track_modes:
+                # Untracked files carry no index mode, but git records the
+                # worktree executable bit when the task adds them.
+                stat = target.stat()
+                fingerprint += (
+                    ":mode:"
+                    + ("100755" if stat.st_mode & 0o100 else "100644")
+                )
         except OSError:
             fingerprint += ":unreadable"
         entries[path] = fingerprint
+    if track_modes:
+        for path, delta in _mode_deltas(workspace).items():
+            if path in entries:
+                entries[path] += f":mode:{delta}"
     return entries
 
 
@@ -470,14 +535,35 @@ def commit_verified_work(
             reason="no_task_changes_to_commit",
         )
     # Stage only the selected task-owned paths; never a blind `git add -A`.
-    added = _git(workspace, "add", "--", *paths)
+    # Pathspecs are literal so a task-owned file such as ":colon.txt" is
+    # matched by name rather than treated as pathspec magic.
+    added = _git(
+        workspace,
+        "add",
+        "--",
+        *paths,
+        literal_pathspecs=True,
+    )
     if added.returncode != 0:
         return CommitResult(
             commit_present=False,
             reason=f"git_add_failed:{added.stderr.strip()[:200]}",
         )
     message = f"autopilot: {task.id} {task.title}".strip()
-    committed = _git(workspace, "commit", "-m", message)
+    # Commit only the task paths: plain `git commit` would sweep any
+    # pre-existing staged changes into the task commit, while `--only`
+    # commits the paths from the worktree and leaves other index entries
+    # staged.
+    committed = _git(
+        workspace,
+        "commit",
+        "-m",
+        message,
+        "--only",
+        "--",
+        *paths,
+        literal_pathspecs=True,
+    )
     if committed.returncode != 0:
         return CommitResult(
             commit_present=False,

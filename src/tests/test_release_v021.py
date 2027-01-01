@@ -40,6 +40,8 @@ from autopilot.supervisor import RunOutcome, Supervisor
 from autopilot.supervisor.commit import (
     commit_verified_work,
     current_branch,
+    current_head,
+    pre_task_snapshot,
     push_if_allowed,
 )
 from autopilot.supervisor.verify import run_verify_commands
@@ -290,6 +292,149 @@ class GitSafetyTests(unittest.TestCase):
                     )
                     self.assertTrue((repo / "untracked.txt").exists())
                     self.assertTrue((state_dir / "state.json").exists())
+
+    def test_commit_does_not_sweep_preexisting_staged_changes(self):
+        # Regression: committing must use the task paths, not the whole index,
+        # so a staged change the task never touched stays out of the task
+        # commit and out of HEAD while remaining staged.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = _init_repo(root, branch="experimental")
+            (repo / "keep.txt").write_text("keep original\n", encoding="utf-8")
+            (repo / "base.txt").write_text("base\n", encoding="utf-8")
+            _git(repo, "add", "keep.txt", "base.txt")
+            _git(repo, "commit", "-q", "-m", "base")
+            (repo / "keep.txt").write_text("UNRELATED STAGED\n", encoding="utf-8")
+            _git(repo, "add", "keep.txt")
+            (repo / "base.txt").write_text("UNRELATED UNSTAGED\n", encoding="utf-8")
+            head_before = current_head(repo)
+            snapshot = pre_task_snapshot(repo)
+
+            supervisor, queue, _store, _ledger = _supervisor(
+                root,
+                [
+                    Task(
+                        id="t1",
+                        title="Add file",
+                        model="provider-a/model-a",
+                        commit_required=True,
+                        verify=False,
+                    )
+                ],
+                repo=repo,
+                harness_factory=lambda _task: OpenCodeHarness(
+                    auto_complete=True, write_files={"change.txt": "task work\n"}
+                ),
+            )
+            report = supervisor.run()
+            self.assertEqual(report.outcome, RunOutcome.COMPLETED)
+            self.assertEqual(queue.get("t1").state, TaskState.DONE)
+
+            head_files = set(
+                _git(repo, "show", "--name-only", "--pretty=format:", "HEAD")
+                .stdout.split()
+            )
+            self.assertEqual(head_files, {"change.txt"})
+            self.assertEqual(_git(repo, "show", "HEAD:keep.txt").stdout, "keep original\n")
+            self.assertEqual(_git(repo, "show", "HEAD:base.txt").stdout, "base\n")
+            staged = set(
+                _git(repo, "diff", "--cached", "--name-only").stdout.split()
+            )
+            self.assertEqual(staged, {"keep.txt"})
+            unstaged = set(
+                _git(repo, "diff", "--name-only").stdout.split()
+            )
+            self.assertEqual(unstaged, {"base.txt"})
+            # Head advanced by exactly one commit containing the task path.
+            parents = _git(repo, "rev-list", "--parents", "-n", "1", "HEAD").stdout.split()
+            self.assertEqual(parents[1], head_before)
+
+    def test_commit_handles_task_filename_starting_with_colon(self):
+        # Regression: a produced path beginning with ":" is pathspec magic to
+        # git and must be added/committed literally instead of aborting the
+        # whole commit.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp), branch="experimental")
+            head_before = current_head(repo)
+            snapshot = pre_task_snapshot(repo)
+            (repo / "good.txt").write_text("good\n", encoding="utf-8")
+            (repo / ":colon.txt").write_text("colon\n", encoding="utf-8")
+            result = commit_verified_work(
+                Task(id="t1", commit_required=True),
+                repo,
+                base_head=head_before,
+                pre_snapshot=snapshot,
+            )
+            self.assertTrue(result.commit_present)
+            self.assertTrue(result.created)
+            self.assertEqual(result.reason, "committed")
+            files = set(
+                _git(repo, "show", "--name-only", "--pretty=format:", "HEAD")
+                .stdout.split()
+            )
+            self.assertEqual(files, {":colon.txt", "good.txt"})
+
+    def test_commit_includes_mode_change_on_preexisting_dirty_file(self):
+        # Regression: a chmod on an already-dirty file must count as task
+        # output and reach the commit (git status alone hides mode deltas).
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp), branch="experimental")
+            (repo / "keep.sh").write_text(
+                "#!/bin/sh\n# original\n", encoding="utf-8"
+            )
+            _git(repo, "add", "keep.sh")
+            _git(repo, "commit", "-q", "-m", "base")
+            (repo / "keep.sh").write_text(
+                "#!/bin/sh\n# pre-existing dirty\n", encoding="utf-8"
+            )
+            head_before = current_head(repo)
+            snapshot = pre_task_snapshot(repo)
+            os.chmod(repo / "keep.sh", 0o755)
+            (repo / "new.txt").write_text("task\n", encoding="utf-8")
+            result = commit_verified_work(
+                Task(id="t1", commit_required=True),
+                repo,
+                base_head=head_before,
+                pre_snapshot=snapshot,
+            )
+            self.assertTrue(result.commit_present)
+            self.assertTrue(result.created)
+            self.assertEqual(result.reason, "committed")
+            self.assertEqual(
+                _git(repo, "ls-tree", "HEAD", "keep.sh").stdout.split()[0],
+                "100755",
+            )
+            # Committing the path brings its full worktree content (the
+            # pre-existing diff) along; the mode delta must not be lost.
+            self.assertEqual(
+                _git(repo, "show", "HEAD:keep.sh").stdout,
+                "#!/bin/sh\n# pre-existing dirty\n",
+            )
+            self.assertEqual(_git(repo, "show", "HEAD:new.txt").stdout, "task\n")
+
+    def test_commit_includes_chmod_only_change_on_clean_file(self):
+        # Regression: a chmod-only task is task output, not "no changes".
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp), branch="experimental")
+            (repo / "tool.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+            _git(repo, "add", "tool.sh")
+            _git(repo, "commit", "-q", "-m", "base")
+            head_before = current_head(repo)
+            snapshot = pre_task_snapshot(repo)
+            os.chmod(repo / "tool.sh", 0o755)
+            result = commit_verified_work(
+                Task(id="t1", commit_required=True),
+                repo,
+                base_head=head_before,
+                pre_snapshot=snapshot,
+            )
+            self.assertTrue(result.commit_present)
+            self.assertTrue(result.created)
+            self.assertEqual(result.reason, "committed")
+            self.assertEqual(
+                _git(repo, "ls-tree", "HEAD", "tool.sh").stdout.split()[0],
+                "100755",
+            )
 
     def test_push_denies_branch_mismatch(self):
         with tempfile.TemporaryDirectory() as tmp:
