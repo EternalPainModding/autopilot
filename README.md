@@ -36,7 +36,7 @@ state file and append-only ledger.
 yours. No cloud account, no hosted control plane, no telemetry; secrets live in
 the environment and are never written to config, state, or logs.
 
-## Demo: full loop (fail gate + commit)
+## Demo: the verified loop
 
 <p align="center">
   <img src="docs/media/demo-step1-run.png" alt="Terminal: autopilot run --tasks tasks.yaml --state-dir autopilot-state" width="820">
@@ -46,11 +46,11 @@ the environment and are never written to config, state, or logs.
 </p>
 
 <p align="center">
-  <img src="docs/media/demo-step2-result.png" alt="Terminal: the result — the verified task was committed, the failing task was not" width="820">
+  <img src="docs/media/demo-step2-result.png" alt="Terminal: after the run — the verified task is a commit on the task branch" width="820">
 </p>
 <p align="center">
-  <sub><b>2 &mdash; the result</b>: only verified work is committed; the failing task is
-  left alone (run exits 1). From a real run.</sub>
+  <sub><b>2 &mdash; verified and committed</b>: the task passes its verify gate and lands as
+  a commit on the task branch. Work that fails verification is never committed.</sub>
 </p>
 
 ## Who this is for — and who it is not for
