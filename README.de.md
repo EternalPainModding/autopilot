@@ -40,19 +40,14 @@ State oder Logs geschrieben.
 ## Demo: der verifizierte Loop
 
 <p align="center">
-  <img src="docs/media/demo-step1-run.png" alt="Terminal: autopilot run --tasks tasks.yaml --state-dir autopilot-state" width="820">
+  <img src="docs/media/demo-verified-loop.gif" alt="Autopilot-Demo: Aufgabenliste übergeben, der Agent arbeitet sie ab, verifizierte Arbeit wird committet" width="820">
 </p>
 <p align="center">
-  <sub><b>1 &mdash; starten</b>: Repository und Aufgabenliste übergeben.</sub>
+  <sub>Aus einem echten Lauf, drei Schritte: <b>1</b> Repository und Aufgabenliste übergeben &middot;
+  <b>2</b> der Agent arbeitet die Aufgaben ab und verifiziert jede &middot;
+  <b>3</b> verifizierte Arbeit landet als Commit — was die Verifikation nicht besteht, wird nie committet.</sub>
 </p>
 
-<p align="center">
-  <img src="docs/media/demo-step2-result.png" alt="Terminal: nach dem Lauf — die verifizierte Aufgabe ist ein Commit auf dem Task-Branch" width="820">
-</p>
-<p align="center">
-  <sub><b>2 &mdash; verifiziert und committet</b>: die Aufgabe besteht ihr Verify-Gate und landet
-  als Commit auf dem Task-Branch. Arbeit, die die Verifikation nicht besteht, wird nie committet.</sub>
-</p>
 
 ## Für wen das ist — und für wen nicht
 
