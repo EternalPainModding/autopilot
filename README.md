@@ -68,19 +68,34 @@ binds loopback (`127.0.0.1:18765`) by default and remains overridable.
 
 ## Quickstart
 
-Requirements: Linux (or WSL2/containers) with `bash`, `git`, Python **3.11+**,
-and an OpenAI-compatible provider endpoint (or a local server with no key).
-Runtime dependencies are pinned with hashes in `src/requirements.lock`.
+<p align="center">
+  <sub>Linux / WSL2 / container · <code>bash</code> · <code>git</code> · Python <strong>3.11+</strong> · an OpenAI-compatible endpoint (or a local server with no key).<br>Runtime dependencies are pinned with hashes in <code>src/requirements.lock</code>.</sub>
+</p>
+
+### 1 · Install
+
+<p align="center">
+  <img src="docs/media/quickstart-install.png" alt="Annotated install terminal highlighting state directory, dry-run preview, and venv install" width="820">
+</p>
+<p align="center">
+  <sub><strong>1</strong> state directory · <strong>2</strong> preview only · <strong>3</strong> creates <code>.venv</code> from the hashed lock — never touches secrets.</sub>
+</p>
 
 ```bash
-git clone <your-repo-url> autopilot
-cd autopilot
+git clone <your-repo-url> autopilot && cd autopilot
 export AUTOPILOT_HOME="$PWD/.autopilot-state"
 ./src/install.sh --dry-run        # preview, no changes
 ./src/install.sh                  # creates .venv, installs from hashed lock
 ```
 
-### 1. Configure your provider (BYOK, env-only)
+### 2 · Configure your provider (BYOK, env-only)
+
+<p align="center">
+  <img src="docs/media/quickstart-provider.png" alt="Annotated provider configuration highlighting endpoint, key env name, profile, and model id" width="860">
+</p>
+<p align="center">
+  <sub><strong>1</strong> <code>api_key_env</code> names the env var — never the key · <strong>2</strong> endpoint · <strong>3</strong> profile · <strong>4</strong> model id.</sub>
+</p>
 
 ```bash
 export PROVIDER_A_KEY="<your-api-key>"
@@ -92,27 +107,41 @@ Provider and model-profile JSON use placeholders such as
 `"api_key_env": "PROVIDER_A_KEY"`; inline secret fields are rejected. See
 [`docs/PRODUCT_QUICKSTART.md`](docs/PRODUCT_QUICKSTART.md) for complete examples.
 
-### 2. Write a task list (`tasks.yaml` v2)
+### 3 · Write a task list (`tasks.yaml` v2)
+
+<p align="center">
+  <img src="docs/media/quickstart-tasks.png" alt="Annotated tasks.yaml v2 highlighting repo, branch, model, verify, id, prompt, and verify_commands" width="860">
+</p>
+<p align="center">
+  <sub>Marked fields: <code>repo</code> · <code>branch</code> (main/master refused) · <code>model</code> · <code>verify</code> · <code>id</code> · <code>prompt</code> · <code>verify_commands</code>.</sub>
+</p>
 
 ```yaml
 version: 2
 defaults:
-  repo: <your-repo>                 # path to your local checkout
-  branch: work/autopilot            # main/master are refused for autonomous runs
-  model: provider-a/model-a
-  harness: opencode                 # or "stub" for a deterministic smoke run
-  verify: true
+  repo: <your-repo>                 # 1 local checkout
+  branch: work/autopilot            # 2 main/master refused for autonomous runs
+  model: provider-a/model-a         # 3 profile or provider/model
+  harness: opencode                 #   or "stub" for a deterministic smoke run
+  verify: true                      # 4 gate before commit
   commit_required: true
   retries: 1
 tasks:
-  - id: t1
+  - id: t1                          # 5 task identity
     title: First verified task
-    prompt: Make a small, focused change described here.
-    verify_commands:
+    prompt: Make a small, focused change described here.   # 6 agent instruction
+    verify_commands:                # 7 must exit 0 before commit
       - "python3 -m unittest discover -s tests"
 ```
 
-### 3. Run it
+### 4 · Run it & open the TUI
+
+<p align="center">
+  <img src="docs/media/quickstart-tui.png" alt="Annotated TUI showing status header, queue, view tabs for ledger/cost/providers/status, and controls" width="880">
+</p>
+<p align="center">
+  <sub><strong>1</strong> status header · <strong>2</strong> queue with state/verify/cost · <strong>3</strong> keys 1–5 switch Queue, Ledger, Run &amp; Cost, Providers, Status · <strong>4</strong> controls incl. STOP and cost brake.</sub>
+</p>
 
 ```bash
 # safe smoke path (deterministic stub harness, no network/key)
@@ -135,6 +164,22 @@ engages the cost brake, `r` requeues a stalled task.
 
 Exit codes: `0` completed, `1` partial failure/blocked, `2` configuration error,
 `3` cost stop, `4` STOP, `5` other error (including stalled).
+
+### 5 · Supervise & gate (optional)
+
+<p align="center">
+  <img src="docs/media/quickstart-supervision.png" alt="Annotated supervision commands: watchdog check, fix, loop, health serve, and autopilot-check gate" width="820">
+</p>
+<p align="center">
+  <sub><strong>1</strong> check · <strong>2</strong> repair once · <strong>3</strong> loop every 300s · <strong>4</strong> loopback health server · <strong>5</strong> release gate.</sub>
+</p>
+
+```bash
+bin/autopilot-watchdog.sh --check --state-dir "$AUTOPILOT_HOME"
+bin/autopilot-watchdog.sh --fix --state-dir "$AUTOPILOT_HOME" --tasks tasks.yaml
+autopilot health --state-dir "$AUTOPILOT_HOME" --serve
+bin/autopilot-check               # shared release gate -> GATE: ALL GREEN
+```
 
 ## Supervision
 
