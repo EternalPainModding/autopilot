@@ -33,15 +33,14 @@ Bring your own key (BYOK).
 ## See it work
 
 <p align="center">
-  <img src="media/demo-step1-run.png" alt="Terminal: autopilot run --tasks tasks.yaml --state-dir autopilot-state" width="820">
+  <img src="media/demo-verified-loop.gif" alt="Autopilot demo: hand it a task list, the agent works through it, verified work is committed" width="820">
 </p>
-<p align="center"><sub><b>1 &mdash; run it</b>: give it a repository and a task list.</sub></p>
-
 <p align="center">
-  <img src="media/demo-step2-result.png" alt="Terminal: after the run — the verified task is a commit on the task branch" width="820">
+  <sub>From a real run, three steps: <b>1</b> hand it a repository and a task list &middot;
+  <b>2</b> the agent works through the tasks, verifying each one &middot;
+  <b>3</b> verified work lands as a commit — work that fails verification is never committed.</sub>
 </p>
-<p align="center"><sub><b>2 &mdash; verified and committed</b>: the task passes its verify gate
-and lands as a commit on the task branch.</sub></p>
+
 
 ## Start here
 
