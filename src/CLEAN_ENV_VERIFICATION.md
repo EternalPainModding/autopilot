@@ -1,4 +1,6 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
+
+> **Internal engineering document.** Not a user-facing guide; see README.md and docs/PRODUCT_*.md.
 # Clean-environment verification (WS-7 / WS-12)
 
 Date: 2027-01-01

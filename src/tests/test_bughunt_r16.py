@@ -423,6 +423,7 @@ class SupervisorRegressionR16Tests(unittest.TestCase):
                 repo=str(repo),
                 model="provider-a/model-a",
                 commit_required=False,
+                verify=False,
                 stall_seconds=0.02,
                 stall_policy="wait",
             )

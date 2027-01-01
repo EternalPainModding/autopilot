@@ -46,6 +46,10 @@ class ProductDocsTests(unittest.TestCase):
     def test_product_docs_exist_and_have_spdx_headers(self):
         paths = [
             REPO_ROOT / "README.md",
+            REPO_ROOT / "README.de.md",
+            REPO_ROOT / "CONTRIBUTING.md",
+            REPO_ROOT / "SECURITY.md",
+            REPO_ROOT / ".gitignore",
             REPO_ROOT / "docs" / "PRODUCT_QUICKSTART.md",
             REPO_ROOT / "docs" / "PRODUCT_OPERATIONS.md",
             REPO_ROOT / "docs" / "PRODUCT_PLAN.md",
@@ -67,15 +71,23 @@ class ProductDocsTests(unittest.TestCase):
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         for needle in (
             "src/install.sh",
-            "autopilot tui",
+            ".venv/bin/autopilot run",
+            ".venv/bin/autopilot tui",
             "AUTOPILOT_HOME",
             "docs/PRODUCT_PLAN.md",
             "docs/PRODUCT_ROADMAP.md",
             "docs/PRODUCT_OPERATIONS.md",
             "docs/PRODUCT_QUICKSTART.md",
-            "src/NOTES.md",
             "src/CHANGELOG.md",
             "docs/media/",
+            "Who this is for",
+            "Aider",
+            "OpenHands",
+            "demo-loop.gif",
+            "Limitations",
+            "STOP is cooperative",
+            "https://github.com/EternalPainModding/autopilot.git",
+            "Internal engineering documents",
         ):
             self.assertIn(needle, readme)
         quickstart = (
@@ -86,14 +98,17 @@ class ProductDocsTests(unittest.TestCase):
             "verify_commands",
             "stop_after",
             "tui",
-            "autopilot run",
+            ".venv/bin/autopilot run",
             "src/install.sh",
             "AUTOPILOT_PROVIDERS_CONFIG",
             "AUTOPILOT_MODEL_PROFILES",
+            "AUTOPILOT_OPENCODE_BIN",
             "<your-repo>",
             "env-only",
             "bin/autopilot-check",
             "systemd",
+            "autopilot retry",
+            "cooperative",
         ):
             self.assertIn(needle, quickstart)
         operations = (
@@ -113,12 +128,18 @@ class ProductDocsTests(unittest.TestCase):
             "autopilot tui",
             "AUTOPILOT_HOME",
             "bin/autopilot-check",
+            "autopilot retry",
+            "cooperative",
+            "Git safety",
         ):
             self.assertIn(needle, operations)
 
     def test_product_docs_and_new_surface_have_no_banned_patterns(self):
         paths = [
             REPO_ROOT / "README.md",
+            REPO_ROOT / "README.de.md",
+            REPO_ROOT / "CONTRIBUTING.md",
+            REPO_ROOT / "SECURITY.md",
             REPO_ROOT / "docs" / "PRODUCT_QUICKSTART.md",
             REPO_ROOT / "docs" / "PRODUCT_OPERATIONS.md",
             REPO_ROOT / "docs" / "PRODUCT_PLAN.md",
@@ -139,60 +160,32 @@ class ProductDocsTests(unittest.TestCase):
 
 
 class ReleaseMetadataTests(unittest.TestCase):
-    def test_version_and_changelog_finalized_for_v02(self):
-        self.assertEqual(__version__, "0.2.0")
+    def test_version_and_changelog_finalized_for_v021(self):
+        self.assertEqual(__version__, "0.2.1")
         pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "0.2.0"', pyproject)
+        self.assertIn('version = "0.2.1"', pyproject)
         self.assertIn('readme = "README.md"', pyproject)
         changelog = (REPO_ROOT / "src" / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertIn("## [0.2.1]", changelog)
         self.assertIn("## [0.2.0]", changelog)
         self.assertIn("v0.2", changelog)
         self.assertNotIn("NOT cut", changelog)
 
-    def test_release_readiness_checks_every_dod_item_and_release_status(self):
+    def test_release_readiness_is_honest_internal_status_page(self):
         text = (REPO_ROOT / "src" / "RELEASE_READINESS.md").read_text(
             encoding="utf-8"
         )
-        self.assertIn("v0.2", text)
+        self.assertIn("Internal engineering document", text)
+        self.assertIn("v0.2.1", text)
         self.assertIn("private repository", text)
-        self.assertNotIn("NOT cut", text)
-        self.assertGreaterEqual(text.count("- [x]"), 10)
-        self.assertIn("- [ ]", text)  # independent second-user validation open
-        for topic in (
-            "WS-5",
-            "WS-7",
-            "WS-9",
-            "WS-11",
-            "WS-12",
-            "WS-14",
-            "Clean-environment",
-            "Definition of Done",
-            "supervision-config",
-        ):
-            self.assertIn(topic, text)
-        # Every DoD item has an explicit Evidence pointer.
-        dod = text.split("## Definition of Done (plan section 15)", 1)[1]
-        dod = dod.split("## Fresh-machine runbook", 1)[0]
-        self.assertEqual(dod.count("- [x]"), 11)
-        self.assertEqual(dod.count("- [ ]"), 1)
-        self.assertGreaterEqual(dod.count("Evidence:"), 12)
-        self.assertIn("ONLY human-required open DoD item", dod)
-        # The one human-required item has an exact fresh-machine runbook.
-        runbook = text.split("## Fresh-machine runbook (second user", 1)[1]
-        for needle in (
-            "src/install.sh",
-            "bin/autopilot-check",
-            "PROVIDER_A_KEY",
-            "providers.json",
-            "model_profiles.json",
-            "tasks.yaml",
-            "autopilot run",
-            "autopilot health",
-            "autopilot tui",
-            "autopilot-watchdog.sh --check",
-            "commit hash",
-        ):
-            self.assertIn(needle, runbook)
+        self.assertIn("Known limitations", text)
+        self.assertIn("Unvalidated paths", text)
+        self.assertIn("Definition of Done", text)
+        self.assertIn("supervision-config", text)
+        self.assertIn("OPEN", text)
+        self.assertNotIn("zero known open bugs", text)
+        self.assertNotIn("CLEAN — zero", text)
+        self.assertIn("OpenCode owns provider", text)
 
     def test_gate_includes_lockfile_step_and_install_uses_lock(self):
         self.assertIn("lockfile", STEP_NAMES)
@@ -205,6 +198,8 @@ class ReleaseMetadataTests(unittest.TestCase):
         self.assertIn("--require-hashes", workflow)
         self.assertIn("src/requirements.lock", workflow)
         self.assertIn("branches: [main]", workflow)
+        self.assertIn("clean-container", workflow)
+        self.assertIn(".venv/bin/autopilot run", workflow)
         self.assertNotIn("experimental", workflow)
 
 

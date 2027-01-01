@@ -20,6 +20,7 @@ STDLIB = set(sys.stdlib_module_names) | {"__future__"}
 ALLOWED_CORE_INTERFACES = (
     "autopilot.core.models",
     "autopilot.core.errors",
+    "autopilot.core.env",
 )
 ALLOWED_TUI_CORE = (
     "autopilot.core.state",
@@ -99,11 +100,14 @@ def _allowed(layer: str, target: str) -> bool:
         )
     if layer == "cli":
         return (
-            _matches(target, "yaml")
+            target == "autopilot"
+            or target.startswith("autopilot.__version__")
+            or _matches(target, "yaml")
             or _matches(target, "autopilot.cli")
             or _matches(target, "autopilot.core")
             or _matches(target, "autopilot.tui")
             or _matches(target, "autopilot.providers")
+            or _matches(target, "autopilot.harness")
             or _matches(target, "autopilot.supervisor")
             or _matches(target, "autopilot.supervision")
         )

@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-# Sample tasks.yaml v2 for the R2 headless smoke path.
-# Uses the deterministic OpenCode stub harness and placeholder identifiers.
+# Sample tasks.yaml v2 for the headless smoke path.
+# Uses the deterministic stub harness, a non-git demo workspace, and placeholders.
 version: 2
 
 defaults:
-  repo: .
+  repo: src/tests/fixtures/demo-repo
   branch: experimental
   model: provider-a/model-a
   harness: stub

@@ -10,7 +10,8 @@ Set `AUTOPILOT_HOME` (or pass `--state-dir` / `--home`) to a writable directory.
 It contains:
 
 - `state.json` — derived current view (status, tasks, leases, cost summary,
-  STOP reason, provider/profile projections, active process group).
+  STOP reason, provider/profile projections with `{env:NAME}` placeholders
+  preserved instead of resolved values, active process group).
 - `ledger.jsonl` — append-only event history (claims, transitions, verify
   results, commits, costs, stops, watchdog events). Secrets are redacted.
 - `STOP` — STOP sentinel with an optional reason.
@@ -89,9 +90,9 @@ unit files and the venv.
 ### Health endpoint
 
 ```bash
-autopilot health --state-dir "$AUTOPILOT_HOME"
-autopilot health --state-dir "$AUTOPILOT_HOME" --json
-autopilot health --state-dir "$AUTOPILOT_HOME" --serve
+.venv/bin/autopilot health --state-dir "$AUTOPILOT_HOME"
+.venv/bin/autopilot health --state-dir "$AUTOPILOT_HOME" --json
+.venv/bin/autopilot health --state-dir "$AUTOPILOT_HOME" --serve
 ```
 
 `--serve` binds the central supervision config default
@@ -149,10 +150,12 @@ file per process.
 
 | Variable | Default | Behavior |
 |----------|---------|----------|
-| `AUTOPILOT_MAX_TASK_COST_USD` | unset | Hard per-task cap. Unknown estimate blocks the claim conservatively. |
-| `AUTOPILOT_REQUIRE_VERIFY` | `1` | Verification required before commit. |
-| `AUTOPILOT_ALLOW_PUSH` | `0` | Explicit opt-in for push after verification. |
+| `AUTOPILOT_MAX_TASK_COST_USD` | unset | Per-task cap enforced on reported cost. Unknown pre-claim estimates are allowed by default; if the harness reports no cost, the cap cannot be enforced for that run. |
+| `AUTOPILOT_COST_CAP_REQUIRE_ESTIMATE` | `0` | `1` opts into fail-closed pre-claim blocking when the cost estimate is unknown (needed for harnesses without an estimator, including OpenCode). |
+| `AUTOPILOT_REQUIRE_VERIFY` | `1` | Verification required before commit; `0` is an explicit opt-out. Empty `verify_commands` with verification required is a hard failure. |
+| `AUTOPILOT_ALLOW_PUSH` | `0` | Explicit opt-in for push after verification. Push failure is non-success (exit `1`). |
 | `AUTOPILOT_ALLOW_PROTECTED_PUSH` | `0` | Explicit opt-in for protected branches (`main`/`master`); force-push is always refused. |
+| `AUTOPILOT_ALLOW_PROTECTED_BRANCH` | `0` | `1` permits running/committing on `main`/`master` as the baseline branch; default refuses them. |
 | `AUTOPILOT_STALL_POLICY` | `stop_process_group` | `wait`, `checkpoint_request`, `stop_process_group`, `end_run`. |
 | `AUTOPILOT_STALL_WINDOWS` | `1` | Consecutive empty activity windows before a stall. |
 
@@ -163,26 +166,56 @@ file per process.
   never the key value), optional `headers_env`, `default_model_profile`,
   `capabilities`, `timeout_s`, and notes. Inline secret fields are rejected.
   `{env:NAME}` placeholders resolve at load time; missing variables are config
-  errors.
+  errors. Resolved values are not written to `state.json`; the state projection
+  keeps the placeholder text.
 - `AUTOPILOT_MODEL_PROFILES` — model profiles JSON path. Profiles carry `model`,
   required `source` attribution, optional `provider`, `params`, `fallback`, and
-  scoped `chat_template_kwargs` (only on scoped/variant profiles).
+  scoped `chat_template_kwargs` (only on scoped/variant profiles). Resolved
+  `{env:NAME}` profile values are likewise masked in `state.json`.
+- **Provider ownership:** OpenCode owns the actual provider endpoint/auth
+  configuration (its own config/env). Autopilot's provider registry is
+  metadata/status and environment-variable allowlisting; Autopilot passes only
+  the selected model id to the harness plus a minimal allowlisted environment
+  containing standard process variables, `OPENCODE_*` variables, and the
+  provider env var names named by the registry. Unrelated process secrets are
+  not forwarded.
 - Model selection: task `model` and comma-separated `fallback_model`, plus
   profile `fallback`; deduplicated in order. Fallback only for classified
   transient failures; auth/config failures fail fast.
 
 ### Harness
 
-- `harness: opencode` (default) or per-task `harness: stub` for deterministic
-  tests. `AUTOPILOT_OPENCODE_BIN` overrides the harness binary path.
-- A new harness implements the adapter contract (start, events, status, cost,
-  diff, result, cancel, activity/process-group reporting) and does not change
-  queue logic.
+- `harness: opencode` (default real harness) or per-task `harness: stub` for
+  deterministic tests. `AUTOPILOT_OPENCODE_BIN` overrides the harness binary
+  path. `autopilot run` preflights the binary and returns exit `2` with an
+  actionable message when it is missing.
+- There is no `prime-agent` adapter. A new harness implements the adapter
+  contract (start, events, status, cost, diff, result, cancel,
+  activity/process-group reporting) and does not change queue logic.
+
+### Git safety
+
+- Before work, Autopilot checks out or creates `task.branch`. Protected
+  baselines (`main`/`master`) are refused unless
+  `AUTOPILOT_ALLOW_PROTECTED_BRANCH=1`; a task with no `branch` inherits the
+  current branch only if it is not protected.
+- Commits stage only paths changed/created during the task (compared against a
+  pre-task snapshot) using scoped `git add -- <paths>`; pre-existing dirty or
+  untracked files are not committed. State directories (including
+  `.autopilot-state` and the configured `--state-dir` inside the repository)
+  are excluded. The actual branch is re-checked before commit and push.
 
 ### CLI/TUI
 
-- `autopilot run`, `autopilot tui`, `autopilot stop`, `autopilot cost-brake`,
-  `autopilot restart-stalled`, `autopilot health`, `autopilot check`.
+- `autopilot --version`, `autopilot run`, `autopilot tui`, `autopilot stop`,
+  `autopilot cost-brake`, `autopilot restart-stalled`, `autopilot retry`,
+  `autopilot health`, `autopilot check`.
+- `autopilot run` with no tasks file (no `--tasks` and no `./tasks.yaml`)
+  exits `2` instead of succeeding silently, so cron jobs see the misconfig.
+- `autopilot stop` updates queued task states atomically under the state lock;
+  STOP is cooperative (the active task runs to completion and can commit).
+- `autopilot retry` explicitly requeues `blocked`/`failed` tasks to `ready`
+  (optional `--task ID`; refuses while STOP is active).
 - `AUTOPILOT_TUI_BANNER=1` enables the optional ASCII header banner (off by
   default); `--banner` does the same per launch.
 
@@ -190,8 +223,8 @@ file per process.
 
 ```bash
 bin/autopilot-check
-autopilot check --list
-autopilot check --only lockfile,unit,watchdog-check
+.venv/bin/autopilot check --list
+.venv/bin/autopilot check --only lockfile,unit,watchdog-check
 ```
 
 Steps: `import`, `lockfile`, `supervision-config`, `unit`, `cli-help`,
@@ -214,25 +247,41 @@ from `src/requirements.lock` with `--require-hashes`.
    `autopilot run --rebuild-state --tasks tasks.yaml --state-dir "$AUTOPILOT_HOME"`.
 3. **Failed verification gate** — inspect `verify_failed` / task `last_error`
    in the ledger and state; fix the task/repo, then rerun. Retries are bounded by
-   the task `retries` value; fallback is not triggered by verify failures.
-4. **Partial commit / missing required commit** — a missing required commit is
+   the task `retries` value; fallback is not triggered by verify failures. A
+   verify failure with no retries stays `failed` with
+   `last_error=verify_failed:<reason>` (not `blocked`/`retries_exhausted`) and
+   the ledger `verify_failed` event carries the failing command/output.
+   `verify: true` with empty `verify_commands` fails closed unless explicitly
+   disabled (`verify: false` or `AUTOPILOT_REQUIRE_VERIFY=0`).
+4. **Blocked/failed tasks on rerun** — a rerun does not automatically retry
+   `blocked`/`failed` tasks. Use `autopilot retry --state-dir "$AUTOPILOT_HOME"`
+   (optionally `--task ID`) to atomically requeue them to `ready` and record
+   `retry_blocked`; then rerun `autopilot run`. STOP must be cleared first.
+5. **Partial commit / missing required commit** — a missing required commit is
    reported separately from a verify failure (`MissingCommitError`, task left
    `verified`). Inspect `git status`/`git log` in the workspace, then rerun or
-   reset the task through the normal queue path. Push policy fails closed.
-5. **Cost-burn stop** — `autopilot cost-brake` writes STOP with a `cost_brake:`
+   reset the task through the normal queue path. Push policy fails closed; a
+   failed push records `push_failed` and makes the run exit `1`.
+6. **Cost-burn stop** — `autopilot cost-brake` writes STOP with a `cost_brake:`
    reason, sets `cost_stopped`, and records `cost_stop`/`stop` events plus a
    `cost_cap` alert. Remove STOP only after inspecting spend; the watchdog will
    not resume a stopped run.
-6. **STOP semantics** — `autopilot stop` writes the sentinel and marks queued
-   work `stopped`; active work completes gracefully. Clear the STOP sentinel (or
-   remove `$AUTOPILOT_HOME/STOP`) to allow new claims.
-7. **Stalled task** — stall detection emits `stall_detected`/`stall_action`,
+7. **STOP semantics (cooperative)** — `autopilot stop` writes the sentinel,
+   atomically marks queued tasks `stopped`, and records the reason. The active
+   task runs to completion and can commit; there is no forced abort. Clear the
+   STOP sentinel (or remove `$AUTOPILOT_HOME/STOP`) to allow new claims.
+8. **Stalled task** — stall detection emits `stall_detected`/`stall_action`,
    stops the process group by default, fails the task with `error_kind=stall`,
-   and records a `stall` alert. `autopilot restart-stalled` or TUI `r` requeues
-   only when policy allows (no STOP, no cost brake, detected stall).
-8. **Restart failure class (dependency/import/config)** — bounded retries emit
+   and records a `stall` alert. With the default `stop_process_group` the run
+   reports partial failure (exit `1`); `stall_policy: end_run` ends the run
+   with the stalled outcome (exit `5`). `autopilot restart-stalled` or TUI `r`
+   requeues only when policy allows (no STOP, no cost brake, detected stall).
+9. **Restart failure class (dependency/import/config)** — bounded retries emit
    `watchdog_restart_failed` with exit code and log tail, then suppress and alert.
    Fix the environment/config, clear `watchdog-state.json`, and run `--fix`.
+10. **Config errors** — missing `{env:NAME}` placeholders, invalid
+    provider/profile/supervision config, a missing tasks file, or a missing
+    harness binary return exit `2` with actionable text (not a partial run).
 
 ## Backup, upgrade, and uninstall
 

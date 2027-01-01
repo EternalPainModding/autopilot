@@ -71,14 +71,14 @@ class TuiParityTests(unittest.TestCase):
             self.assertEqual(headless["status"], "stopped_after_boundary")
             self.assertEqual(
                 [(t["id"], t["state"]) for t in headless["tasks"]],
-                [("t1", "done"), ("t2", "done"), ("t3", "blocked")],
+                [("t1", "done"), ("t2", "done"), ("t3", "failed")],
             )
             self.assertEqual(headless["stop_reason"], "stop_after:t3")
             self.assertEqual(headless["cost"]["unknown_count"], 3)
             # CLI output lines agree with the projection summary.
             self.assertIn("t1: done", out)
             self.assertIn("t2: done", out)
-            self.assertIn("t3: blocked", out)
+            self.assertIn("t3: failed", out)
             self.assertIn("reported_usd:0.0000", out)
             self.assertIn("unknown:3", out)
             self.assertIn("stop_reason=stop_after:t3", out)
@@ -123,11 +123,12 @@ class TuiParityTests(unittest.TestCase):
             tasks.write_text(
                 "version: 2\n"
                 "defaults:\n"
-                "  repo: .\n"
+                "  repo: src/tests/fixtures/demo-repo\n"
                 "  branch: experimental\n"
                 "  model: profile-a\n"
                 "  harness: stub\n"
                 "  commit_required: false\n"
+                "  verify: false\n"
                 "tasks:\n"
                 "  - id: t1\n"
                 "    title: Profile task\n"

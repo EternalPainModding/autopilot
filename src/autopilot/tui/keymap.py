@@ -67,7 +67,7 @@ class Keymap:
             Binding("enter", "drilldown", "detail"),
         )
         self.control_bindings: tuple[Binding, ...] = (
-            Binding("s", "stop", "STOP"),
+            Binding("s", "stop", "STOP (cooperative: active task runs to completion and can commit)"),
             Binding("b", "cost_brake", "cost brake"),
             Binding("r", "restart_stalled", "restart stalled"),
         )
@@ -136,6 +136,8 @@ class Keymap:
             return None
         if key == "enter":
             return key, "detail"
+        if key == "s":
+            return key, "STOP"
         if key == "b":
             return key, "brake"
         if key == "r":

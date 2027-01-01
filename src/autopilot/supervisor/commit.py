@@ -9,6 +9,7 @@ provider/harness implementations or legacy code.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import signal
 import subprocess
@@ -137,11 +138,26 @@ def _git(
 
 
 def is_git_workspace(workspace: Path) -> bool:
+    """True only when ``workspace`` is the root of its own git work tree.
+
+    A plain subdirectory inside another repository is deliberately treated as
+    non-git: otherwise branch checkout/commit would silently mutate the parent
+    repository.
+    """
+    target = Path(workspace)
     try:
-        completed = _git(Path(workspace), "rev-parse", "--is-inside-work-tree")
+        completed = _git(target, "rev-parse", "--show-toplevel")
     except OSError:
         return False
-    return completed.returncode == 0 and completed.stdout.strip() == "true"
+    if completed.returncode != 0:
+        return False
+    top = completed.stdout.strip()
+    if not top:
+        return False
+    try:
+        return Path(top).resolve() == target.resolve()
+    except OSError:
+        return False
 
 
 def current_head(workspace: Path) -> str | None:
@@ -157,16 +173,231 @@ def current_branch(workspace: Path) -> str | None:
     if not is_git_workspace(workspace):
         return None
     completed = _git(Path(workspace), "rev-parse", "--abbrev-ref", "HEAD")
-    if completed.returncode != 0:
+    if completed.returncode == 0 and completed.stdout.strip():
+        return completed.stdout.strip()
+    # Unborn branch (no commits yet): resolve the symbolic HEAD name.
+    symbolic = _git(Path(workspace), "symbolic-ref", "--short", "HEAD")
+    if symbolic.returncode != 0:
         return None
-    return completed.stdout.strip() or None
+    return symbolic.stdout.strip() or None
 
 
 def has_uncommitted_changes(workspace: Path) -> bool:
     if not is_git_workspace(workspace):
         return False
-    completed = _git(Path(workspace), "status", "--porcelain")
+    completed = _git(workspace, "status", "--porcelain")
     return completed.returncode == 0 and bool(completed.stdout.strip())
+
+
+def branch_exists(workspace: Path, branch: str) -> bool:
+    completed = _git(
+        workspace, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"
+    )
+    return completed.returncode == 0
+
+
+@dataclass(frozen=True)
+class BranchResult:
+    ok: bool
+    branch: str | None = None
+    created: bool = False
+    reason: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "branch": self.branch,
+            "created": self.created,
+            "reason": self.reason,
+        }
+
+
+def ensure_task_branch(
+    task: Task,
+    workspace: Path,
+    *,
+    policy: Policy,
+) -> BranchResult:
+    """Check out or create the task branch; refuse protected baselines.
+
+    If the task names no branch, the current branch is used only when it is
+    not protected. ``main``/``master`` are refused unless the operator set
+    ``AUTOPILOT_ALLOW_PROTECTED_BRANCH=1`` explicitly.
+    """
+    workspace = Path(workspace)
+    if not is_git_workspace(workspace):
+        return BranchResult(ok=False, reason="not_a_git_repository")
+    current = current_branch(workspace)
+    if current is None:
+        return BranchResult(ok=False, reason="branch_detection_failed")
+    if current == "HEAD":
+        return BranchResult(ok=False, reason="detached_head")
+    requested_raw = task.branch.strip() if isinstance(task.branch, str) else ""
+    if requested_raw.startswith("refs/heads/"):
+        requested_raw = requested_raw[len("refs/heads/") :]
+    requested = requested_raw or None
+    target = requested or current
+    denial = policy.branch_denial_reason(target)
+    if denial is not None:
+        return BranchResult(
+            ok=False, branch=target, reason=f"{denial}:{target}"
+        )
+    if requested is None or requested == current:
+        return BranchResult(ok=True, branch=current)
+    created = False
+    if branch_exists(workspace, requested):
+        checked = _git(workspace, "checkout", requested)
+    else:
+        checked = _git(workspace, "checkout", "-b", requested)
+        created = checked.returncode == 0
+    if checked.returncode != 0:
+        detail = (checked.stderr or checked.stdout or "").strip()[:200]
+        return BranchResult(
+            ok=False,
+            branch=requested,
+            reason=f"branch_checkout_failed:{detail or requested}",
+        )
+    actual = current_branch(workspace)
+    if actual != requested:
+        return BranchResult(
+            ok=False,
+            branch=actual,
+            reason=f"branch_mismatch:{actual}!={requested}",
+        )
+    return BranchResult(ok=True, branch=requested, created=created)
+
+
+def _dirty_fingerprints(workspace: Path) -> dict[str, str]:
+    """Snapshot dirty/untracked paths with a content fingerprint each."""
+    workspace = Path(workspace)
+    completed = _git(workspace, "status", "--porcelain=v1", "-z", "-uall")
+    if completed.returncode != 0:
+        return {}
+    raw = completed.stdout or ""
+    tokens = raw.split("\0")
+    entries: dict[str, str] = {}
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        index += 1
+        if not token:
+            continue
+        if len(token) < 4:
+            continue
+        status = token[:2]
+        path = token[3:]
+        # Renames/copies include the original path as the next NUL token.
+        if status[0] in {"R", "C"} or status[1] in {"R", "C"}:
+            index += 1
+        fingerprint = status
+        target = workspace / path
+        try:
+            if target.is_symlink():
+                fingerprint += ":link:" + os.readlink(target)
+            elif target.is_file():
+                digest = hashlib.sha256()
+                with target.open("rb") as handle:
+                    for chunk in iter(lambda: handle.read(65536), b""):
+                        digest.update(chunk)
+                fingerprint += ":sha256:" + digest.hexdigest()
+            elif target.exists():
+                fingerprint += ":exists"
+            else:
+                fingerprint += ":missing"
+        except OSError:
+            fingerprint += ":unreadable"
+        entries[path] = fingerprint
+    return entries
+
+
+def pre_task_snapshot(workspace: Path) -> dict[str, str]:
+    """Capture dirty/untracked workspace paths before a harness runs."""
+    if not is_git_workspace(Path(workspace)):
+        return {}
+    return _dirty_fingerprints(Path(workspace))
+
+
+def _relative_exclude_prefixes(
+    workspace: Path,
+    exclude_paths: tuple[Path | str, ...],
+) -> tuple[str, ...]:
+    root = Path(workspace).resolve()
+    prefixes: list[str] = []
+    for raw in exclude_paths:
+        if raw is None:
+            continue
+        candidate = Path(raw).expanduser()
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            resolved = candidate
+        if resolved == root:
+            continue
+        try:
+            rel = resolved.relative_to(root)
+        except ValueError:
+            continue
+        text = rel.as_posix().strip("/")
+        if text:
+            prefixes.append(text)
+    return tuple(prefixes)
+
+
+def _is_excluded_path(path: str, prefixes: tuple[str, ...]) -> bool:
+    normalized = path.replace("\\", "/")
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    parts = [part for part in normalized.split("/") if part]
+    if any(part == ".autopilot-state" for part in parts):
+        return True
+    for prefix in prefixes:
+        if normalized == prefix or normalized.startswith(prefix + "/"):
+            return True
+    return False
+
+
+def task_produced_paths(
+    workspace: Path,
+    pre_snapshot: dict[str, str] | None,
+    *,
+    exclude_paths: tuple[Path | str, ...] = (),
+) -> list[str]:
+    """Return paths changed/created during the task, excluding state dirs."""
+    current = _dirty_fingerprints(Path(workspace))
+    before = pre_snapshot or {}
+    prefixes = _relative_exclude_prefixes(workspace, exclude_paths)
+    produced: list[str] = []
+    for path, fingerprint in sorted(current.items()):
+        if _is_excluded_path(path, prefixes):
+            continue
+        if path not in before or before[path] != fingerprint:
+            produced.append(path)
+    return produced
+
+
+def _protected_or_mismatched(
+    workspace: Path,
+    task: Task,
+    policy: Policy,
+    *,
+    expected_branch: str | None,
+) -> str | None:
+    actual = current_branch(workspace)
+    if actual is None:
+        return "branch_detection_failed"
+    if actual == "HEAD":
+        return "detached_head"
+    expected = expected_branch
+    if expected is None and isinstance(task.branch, str) and task.branch.strip():
+        expected = task.branch.strip()
+        if expected.startswith("refs/heads/"):
+            expected = expected[len("refs/heads/") :]
+    if expected is not None and actual != expected:
+        return f"branch_mismatch:{actual}!={expected}"
+    denial = policy.branch_denial_reason(actual)
+    if denial is not None:
+        return f"{denial}:{actual}"
+    return None
 
 
 def commit_verified_work(
@@ -175,9 +406,13 @@ def commit_verified_work(
     *,
     base_head: str | None = None,
     policy: Policy | None = None,
+    pre_snapshot: dict[str, str] | None = None,
+    state_dir: Path | str | None = None,
+    expected_branch: str | None = None,
 ) -> CommitResult:
-    """Commit verified workspace changes when the task requires a commit."""
+    """Commit only task-owned paths on the expected, non-protected branch."""
     workspace = Path(workspace)
+    active_policy = policy or Policy()
     if not task.commit_required:
         return CommitResult(
             commit_present=True,
@@ -187,6 +422,14 @@ def commit_verified_work(
         return CommitResult(
             commit_present=False,
             reason="not_a_git_repository",
+        )
+    branch_problem = _protected_or_mismatched(
+        workspace, task, active_policy, expected_branch=expected_branch
+    )
+    if branch_problem is not None:
+        return CommitResult(
+            commit_present=False,
+            reason=branch_problem,
         )
     head = current_head(workspace)
     if head is not None and head != base_head:
@@ -212,7 +455,22 @@ def commit_verified_work(
             sha=head,
             reason="no_changes_to_commit",
         )
-    added = _git(workspace, "add", "-A")
+    exclude: list[Path | str] = []
+    if state_dir is not None:
+        exclude.append(Path(state_dir))
+    if active_policy.state_dir is not None:
+        exclude.append(Path(active_policy.state_dir))
+    paths = task_produced_paths(
+        workspace, pre_snapshot, exclude_paths=tuple(exclude)
+    )
+    if not paths:
+        return CommitResult(
+            commit_present=False,
+            sha=head,
+            reason="no_task_changes_to_commit",
+        )
+    # Stage only the selected task-owned paths; never a blind `git add -A`.
+    added = _git(workspace, "add", "--", *paths)
     if added.returncode != 0:
         return CommitResult(
             commit_present=False,
@@ -240,17 +498,26 @@ def push_if_allowed(
     workspace: Path,
     *,
     policy: Policy,
+    expected_branch: str | None = None,
 ) -> PushResult:
-    """Push only under explicit policy; force-push is never attempted."""
-    branch = task.branch or current_branch(Path(workspace))
+    """Push only under explicit policy on the verified actual branch."""
+    workspace = Path(workspace)
+    actual = current_branch(workspace) if is_git_workspace(workspace) else None
+    branch = task.branch or actual
     if isinstance(branch, str):
         branch = branch.strip() or None
+        if branch and branch.startswith("refs/heads/"):
+            branch = branch[len("refs/heads/") :]
+    if expected_branch is not None and branch != expected_branch:
+        return PushResult(attempted=False, denied_reason="branch_mismatch")
+    if actual is not None and branch is not None and actual != branch:
+        return PushResult(attempted=False, denied_reason="branch_mismatch")
     denial = policy.push_denial_reason(branch, force=False)
     if denial is not None:
         return PushResult(attempted=False, denied_reason=denial)
     if not is_git_workspace(workspace):
         return PushResult(attempted=False, denied_reason="not_a_git_repository")
-    completed = _git(Path(workspace), "push", "origin", str(branch))
+    completed = _git(workspace, "push", "origin", str(branch))
     if completed.returncode != 0:
         return PushResult(
             attempted=True,

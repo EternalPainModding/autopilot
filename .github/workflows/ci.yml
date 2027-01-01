@@ -28,6 +28,30 @@ jobs:
         run: bin/autopilot-check
       - name: CLI as installed product (console script)
         run: |
+          .venv/bin/autopilot --version
           .venv/bin/autopilot --help
           .venv/bin/autopilot run --dry-run --tasks src/tests/fixtures/sample-tasks.yaml --state-dir /tmp/ci-state
           .venv/bin/autopilot tui --state-dir /tmp/ci-state --export-snapshot
+
+  clean-container:
+    runs-on: ubuntu-latest
+    env:
+      AUTOPILOT_HOME: ${{ github.workspace }}/.autopilot-state
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Follow the documented quickstart verbatim in a clean container
+        run: |
+          ./src/install.sh --dry-run
+          ./src/install.sh
+          .venv/bin/autopilot --version
+          .venv/bin/autopilot run --dry-run --tasks src/tests/fixtures/sample-tasks.yaml --state-dir "$AUTOPILOT_HOME"
+          set +e
+          .venv/bin/autopilot run --tasks src/tests/fixtures/sample-tasks.yaml --state-dir "$AUTOPILOT_HOME"
+          rc=$?
+          set -e
+          test "$rc" -eq 1
+          test -f "$AUTOPILOT_HOME/state.json"
+          .venv/bin/autopilot tui --state-dir "$AUTOPILOT_HOME" --export-snapshot

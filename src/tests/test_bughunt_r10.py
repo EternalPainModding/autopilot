@@ -108,6 +108,8 @@ def _make_supervisor(
     for task in tasks:
         if task.repo is None:
             task.repo = str(repo)
+        if task.verify is None and not task.verify_commands:
+            task.verify = False
     state_dir = tmp / "state"
     store = StateStore(state_dir)
     ledger = Ledger(store.ledger_path)
@@ -545,14 +547,16 @@ class SupervisionBughuntTests(unittest.TestCase):
                 ),
             )
             report = supervisor.run()
-            self.assertEqual(report.outcome, RunOutcome.COST_STOPPED)
-            self.assertEqual(queue.get("t1").state, TaskState.BLOCKED)
+            self.assertEqual(report.outcome, RunOutcome.COMPLETED)
+            self.assertEqual(queue.get("t1").state, TaskState.DONE)
 
     def test_commit_empty_repo_harness_commit_detected(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"
             repo.mkdir()
-            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(
+                ["git", "init", "-q", "-b", "experimental"], cwd=repo, check=True
+            )
             subprocess.run(
                 ["git", "config", "user.name", "Test User"],
                 cwd=repo,

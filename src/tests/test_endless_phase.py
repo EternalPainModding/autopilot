@@ -101,6 +101,7 @@ def _run_endless(
             "branch": "experimental",
             "model": "provider-a/model-a",
             "commit_required": False,
+            "verify": False,
             "retries": 0,
             "stall_seconds": 60,
         },

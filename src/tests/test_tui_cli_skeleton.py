@@ -173,12 +173,12 @@ class CliTests(unittest.TestCase):
             self.assertIn("t1: ready", out)
             self.assertIn("t2: pending", out)
 
-    def test_run_without_tasks_file_is_ok(self):
+    def test_run_without_tasks_file_is_config_error(self):
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch("pathlib.Path.exists", return_value=False):
-                code, out, _err = self._run(["run", "--dry-run"], tmp)
-            self.assertEqual(code, 0)
-            self.assertIn("no tasks file", out)
+                code, _out, err = self._run(["run", "--dry-run"], tmp)
+            self.assertEqual(code, int(ExitCode.CONFIG_ERROR))
+            self.assertIn("no tasks file", err)
 
     def test_run_missing_explicit_tasks_is_config_error(self):
         with tempfile.TemporaryDirectory() as tmp:

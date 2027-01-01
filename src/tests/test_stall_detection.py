@@ -123,6 +123,8 @@ def _make_supervisor(tmp: Path, task: Task, harness, **kwargs):
     repo.mkdir(exist_ok=True)
     if task.repo is None:
         task.repo = str(repo)
+    if task.verify is None and not task.verify_commands:
+        task.verify = False
     state_dir = tmp / "state"
     store = StateStore(state_dir)
     ledger = Ledger(store.ledger_path)

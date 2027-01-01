@@ -15,8 +15,9 @@ import subprocess
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
+from autopilot.core.env import minimal_env
 from autopilot.core.ledger import redact_text
 
 
@@ -73,16 +74,26 @@ def run_verify_commands(
     workspace: Path,
     *,
     timeout_s: float | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> VerifyResult:
-    """Run every verify command in order; any non-zero exit fails the gate."""
+    """Run every verify command in order; any non-zero exit fails the gate.
+
+    Verify commands receive a minimal allowlisted environment (no provider
+    keys or unrelated secrets) unless an explicit ``env`` mapping is passed.
+    """
     if not commands:
-        return VerifyResult(passed=True, skipped=False, reason="no_verify_commands")
+        return VerifyResult(
+            passed=False,
+            skipped=False,
+            reason="verify_commands_missing",
+        )
     workspace = Path(workspace)
     if not workspace.is_dir():
         return VerifyResult(
             passed=False,
             reason=f"workspace_missing:{workspace}",
         )
+    child_env = dict(env) if env is not None else minimal_env()
     results: list[CommandResult] = []
     for command in commands:
         started = time.monotonic()
@@ -95,6 +106,7 @@ def run_verify_commands(
                 command,
                 shell=True,
                 cwd=str(workspace),
+                env=child_env,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,

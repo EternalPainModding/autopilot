@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "autopilot"
-version = "0.2.0"
+version = "0.2.1"
 description = "Self-hosted, provider-agnostic orchestration tool for supervised coding agents."
 readme = "README.md"
 requires-python = ">=3.11"

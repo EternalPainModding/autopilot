@@ -52,6 +52,9 @@ def record_stop_effect(
     """Write the canonical STOP state and ledger effect (shared by CLI/TUI)."""
     text = str(reason or "stop requested").strip() or "stop requested"
 
+    active_states = {"claimed", "running", "verifying"}
+    terminal_states = {"done"}
+
     def mutate(existing: dict[str, Any]) -> dict[str, Any]:
         existing.update(
             {
@@ -61,6 +64,31 @@ def record_stop_effect(
                 "current_task": None,
             }
         )
+        tasks = existing.get("tasks")
+        if isinstance(tasks, list):
+            for entry in tasks:
+                if not isinstance(entry, dict):
+                    continue
+                state = str(entry.get("state") or "")
+                if state in active_states or state in terminal_states:
+                    continue
+                entry["state"] = "stopped"
+                entry["last_error"] = text
+                entry["lease_owner"] = None
+                entry["leased_at"] = None
+                entry["lease_expires_at"] = None
+        elif isinstance(tasks, dict):
+            for entry in tasks.values():
+                if not isinstance(entry, dict):
+                    continue
+                state = str(entry.get("state") or "")
+                if state in active_states or state in terminal_states:
+                    continue
+                entry["state"] = "stopped"
+                entry["last_error"] = text
+                entry["lease_owner"] = None
+                entry["leased_at"] = None
+                entry["lease_expires_at"] = None
         return existing
 
     store.update(mutate)
@@ -96,7 +124,11 @@ def apply_stop(
     return ControlResult(
         ok=True,
         action="stop",
-        message=f"STOP requested: {text}",
+        message=(
+            f"STOP requested: {text} "
+            "(cooperative: the active task runs to completion and can commit; "
+            "queued tasks are marked stopped)"
+        ),
         changed=True,
     )
 
@@ -246,6 +278,113 @@ def apply_restart_stalled(
     )
 
 
+def apply_retry_blocked(
+    state_dir: Path,
+    *,
+    task_id: str | None = None,
+    reason: str = "operator retry",
+    policy: Policy | None = None,
+) -> ControlResult:
+    """Explicitly requeue blocked/failed tasks so a rerun can process them."""
+    text = str(reason or "operator retry").strip() or "operator retry"
+    store = StateStore(state_dir)
+    ledger = Ledger(store.ledger_path)
+    if store.stop_requested():
+        return ControlResult(
+            ok=False,
+            action="retry",
+            message="retry refused: STOP is active; clear STOP first",
+            task_id=task_id,
+        )
+    outcome: dict[str, Any] = {"requeued": [], "skipped": []}
+
+    def mutate(state: dict[str, Any]) -> dict[str, Any] | None:
+        tasks = state.get("tasks")
+        entries: list[dict[str, Any]] = []
+        if isinstance(tasks, list):
+            entries = [entry for entry in tasks if isinstance(entry, dict)]
+        elif isinstance(tasks, dict):
+            for key, entry in tasks.items():
+                if isinstance(entry, dict):
+                    entry.setdefault("id", str(key))
+                    entries.append(entry)
+        default_eligible = {"blocked", "failed"}
+        explicit_eligible = {"blocked", "failed", "verified", "stopped"}
+        changed = False
+        for entry in entries:
+            entry_id = str(entry.get("id") or "")
+            current = str(entry.get("state") or "")
+            if task_id is not None:
+                if entry_id != task_id:
+                    continue
+                if current not in explicit_eligible:
+                    outcome["skipped"].append(f"{entry_id}:{current}")
+                    continue
+            else:
+                if current not in default_eligible:
+                    continue
+            old_state = current
+            entry["state"] = "ready"
+            entry["last_error"] = None
+            entry["lease_owner"] = None
+            entry["leased_at"] = None
+            entry["lease_expires_at"] = None
+            outcome["requeued"].append((entry_id, old_state))
+            changed = True
+        if not changed:
+            return None
+        if isinstance(tasks, dict):
+            state["tasks"] = [
+                tasks[key]
+                for key in tasks
+                if isinstance(tasks.get(key), dict)
+            ]
+        state["status"] = "ready"
+        state["stop_reason"] = None
+        state["running"] = False
+        state["current_task"] = None
+        return state
+
+    store.update(mutate)
+    requeued = outcome["requeued"]
+    if not requeued:
+        if task_id is not None and outcome["skipped"]:
+            message = (
+                f"retry refused: task {task_id} is "
+                f"{outcome['skipped'][0].split(':', 1)[-1]}, not blocked/failed"
+            )
+        else:
+            message = "retry: no blocked or failed tasks to requeue"
+        return ControlResult(
+            ok=False, action="retry", message=message, task_id=task_id
+        )
+    for entry_id, old_state in requeued:
+        ledger.append(
+            "task_transition",
+            task_id=entry_id,
+            old=old_state,
+            new="ready",
+            reason=text,
+            source="operator",
+        )
+        ledger.append(
+            "retry_blocked",
+            task_id=entry_id,
+            old_state=old_state,
+            new_state="ready",
+            reason=text,
+            source="operator",
+        )
+    ids = ", ".join(entry_id for entry_id, _old in requeued)
+    return ControlResult(
+        ok=True,
+        action="retry",
+        message=f"requeued {len(requeued)} task(s): {ids}",
+        changed=True,
+        task_id=task_id or (requeued[0][0] if len(requeued) == 1 else None),
+    )
+
+
 class OperatorControls:
     """Controller injected into the TUI by the CLI (same functions as CLI)."""
 
@@ -261,3 +400,10 @@ class OperatorControls:
 
     def restart_stalled(self, reason: str = "operator restart") -> ControlResult:
         return apply_restart_stalled(self.state_dir, reason, policy=self.policy)
+
+    def retry_blocked(
+        self, task_id: str | None = None, reason: str = "operator retry"
+    ) -> ControlResult:
+        return apply_retry_blocked(
+            self.state_dir, task_id=task_id, reason=reason, policy=self.policy
+        )

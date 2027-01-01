@@ -142,13 +142,15 @@ class PolicyTests(unittest.TestCase):
         with self.assertRaises(PolicyError):
             Policy.from_env({"AUTOPILOT_MAX_TASK_COST_USD": "-1"})
 
-    def test_cost_check_unknown_is_conservative(self):
+    def test_cost_check_unknown_is_opt_in_conservative(self):
         policy = Policy(max_task_cost_usd=1.0)
         policy.check_cost("t1", 0.5, 0.4)
-        with self.assertRaises(CostCapExceeded):
-            policy.check_cost("t1", None, 0.0)
+        policy.check_cost("t1", None, 0.0)
         with self.assertRaises(CostCapExceeded):
             policy.check_cost("t1", 0.2, 0.9)
+        strict = Policy(max_task_cost_usd=1.0, require_cost_estimate=True)
+        with self.assertRaises(CostCapExceeded):
+            strict.check_cost("t1", None, 0.0)
 
     def test_verification_gate(self):
         policy = Policy(require_verification=True)

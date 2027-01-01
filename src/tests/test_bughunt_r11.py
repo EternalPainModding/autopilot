@@ -97,7 +97,9 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
 def _init_git_repo(root: Path) -> Path:
     repo = root / "repo"
     repo.mkdir()
-    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(
+        ["git", "init", "-q", "-b", "experimental"], cwd=repo, check=True
+    )
     subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo, check=True)
     subprocess.run(
         ["git", "config", "user.email", "test@example.invalid"],
@@ -118,6 +120,8 @@ def _make_supervisor(
     repo = tmp / "repo"
     repo.mkdir(exist_ok=True)
     task.repo = str(repo)
+    if task.verify is None and not task.verify_commands:
+        task.verify = False
     state_dir = tmp / "state"
     store = StateStore(state_dir)
     ledger = Ledger(store.ledger_path)

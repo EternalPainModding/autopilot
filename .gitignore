@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.autopilot-state/
+.autopilot-state*/
+dist/
+build/

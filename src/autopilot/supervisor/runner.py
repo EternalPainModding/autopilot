@@ -19,6 +19,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from autopilot.core.env import minimal_env
 from autopilot.core.errors import (
     ConfigError,
     CostCapExceeded,
@@ -59,6 +60,9 @@ from autopilot.supervision.alerts import (
 from .commit import (
     commit_verified_work,
     current_head,
+    ensure_task_branch,
+    is_git_workspace,
+    pre_task_snapshot,
     push_if_allowed,
 )
 from .endless import (
@@ -417,6 +421,33 @@ class Supervisor:
         except Exception:
             return None
 
+    def _provider_env_names(self) -> tuple[str, ...]:
+        names: set[str] = set()
+        if self.providers is not None:
+            try:
+                specs = self.providers.all()
+            except Exception:
+                specs = []
+            for spec in specs:
+                api_key_env = getattr(spec, "api_key_env", None)
+                if api_key_env:
+                    names.add(str(api_key_env))
+                headers_env = getattr(spec, "headers_env", None) or {}
+                if isinstance(headers_env, Mapping):
+                    for value in headers_env.values():
+                        if value:
+                            names.add(str(value))
+        return tuple(sorted(names))
+
+    def _configure_harness_env(self, harness: HarnessAdapter) -> None:
+        if not hasattr(harness, "env_allowlist"):
+            return
+        try:
+            if not getattr(harness, "env_allowlist", ()):
+                harness.env_allowlist = self._provider_env_names()
+        except Exception:
+            pass
+
     def _task_spent_usd(self, task_id: str) -> float:
         total = 0.0
         for event in self.ledger.read_all():
@@ -650,6 +681,25 @@ class Supervisor:
     ) -> str:
         try:
             return self._execute_claimed(task, chain)
+        except ConfigError as exc:
+            message = str(exc) or exc.__class__.__name__
+            self._errors.append(message)
+            self._ledger(
+                "config_error",
+                task_id=task.id,
+                reason=redact_text(message, limit=400),
+            )
+            try:
+                self._mark_blocked(
+                    task.id, f"config_error:{redact_text(message, limit=200)}"
+                )
+            except Exception:
+                pass
+            try:
+                self._save(status="error", current_task=None, running=False)
+            except Exception:
+                pass
+            raise
         except Exception as exc:  # never crash the supervisor mid-task
             message = str(exc) or exc.__class__.__name__
             self._errors.append(message)
@@ -690,6 +740,31 @@ class Supervisor:
             self._save(status="running", current_task=None, running=False)
             return "failed"
 
+        expected_branch: str | None = None
+        git_workspace = is_git_workspace(workspace)
+        if git_workspace:
+            branch_result = ensure_task_branch(
+                task, workspace, policy=self.policy
+            )
+            if not branch_result.ok:
+                self._ledger(
+                    "branch_refused",
+                    task_id=task.id,
+                    reason=branch_result.reason,
+                    branch=branch_result.branch,
+                )
+                self._mark_blocked(
+                    task.id, f"branch_refused:{branch_result.reason}"
+                )
+                self._save(status="running", current_task=None, running=False)
+                return "blocked"
+            expected_branch = branch_result.branch
+            self._ledger(
+                "branch_created" if branch_result.created else "branch_checked",
+                task_id=task.id,
+                branch=expected_branch,
+            )
+        pre_snapshot = pre_task_snapshot(workspace) if git_workspace else {}
         base_head = current_head(workspace)
         model_index = self._model_indices.get(task.id, 0)
         if model_index >= len(chain):
@@ -720,20 +795,7 @@ class Supervisor:
             result: HarnessResult | None = None
             try:
                 harness = self.harness_factory(task)
-                harness_task = replace(task, model=choice.model)
-                harness.start(harness_task, workspace)
-                self._active_pgid = self._safe_pgid(harness)
-                if self._active_pgid is not None:
-                    self._save(
-                        status="running", current_task=task.id, running=True
-                    )
-                result = self._drive_harness(harness, task.id, task, workspace)
-            except Exception as exc:  # adapters must not crash the supervisor
-                if harness is not None:
-                    try:
-                        harness.cancel()
-                    except Exception:
-                        pass
+            except Exception as exc:  # factory errors stay task-local
                 message = str(exc) or exc.__class__.__name__
                 result = HarnessResult(
                     completed=False,
@@ -747,8 +809,43 @@ class Supervisor:
                     model=choice.model,
                     error=redact_text(message),
                 )
-            finally:
-                self._active_pgid = None
+                harness = None
+            if harness is not None:
+                self._configure_harness_env(harness)
+                try:
+                    harness_task = replace(task, model=choice.model)
+                    harness.start(harness_task, workspace)
+                    self._active_pgid = self._safe_pgid(harness)
+                    if self._active_pgid is not None:
+                        self._save(
+                            status="running", current_task=task.id, running=True
+                        )
+                    result = self._drive_harness(
+                        harness, task.id, task, workspace
+                    )
+                except ConfigError:
+                    self._active_pgid = None
+                    raise
+                except Exception as exc:  # adapters must not crash the supervisor
+                    try:
+                        harness.cancel()
+                    except Exception:
+                        pass
+                    message = str(exc) or exc.__class__.__name__
+                    result = HarnessResult(
+                        completed=False,
+                        error=message,
+                        error_kind=getattr(exc, "error_kind", None),
+                    )
+                    self._ledger(
+                        "harness_error",
+                        task_id=task.id,
+                        attempt=task.attempts,
+                        model=choice.model,
+                        error=redact_text(message),
+                    )
+                finally:
+                    self._active_pgid = None
             if result is None:
                 if harness is not None:
                     try:
@@ -817,7 +914,9 @@ class Supervisor:
                 total_tokens=cost_record.total_tokens,
                 cost_record=cost_record.to_dict(),
             )
-            if self.policy.max_task_cost_usd is not None:
+            if self.policy.max_task_cost_usd is not None and (
+                cost is not None or self.policy.require_cost_estimate
+            ):
                 try:
                     self.policy.check_cost(task.id, cost, spent_usd=spent_before)
                 except CostCapExceeded as exc:
@@ -937,6 +1036,7 @@ class Supervisor:
                     task.verify_commands,
                     workspace,
                     timeout_s=verify_timeout,
+                    env=minimal_env(),
                 )
             else:
                 verify_result = VerifyResult(
@@ -966,10 +1066,11 @@ class Supervisor:
                     reason=verify_result.reason,
                     commands=[cmd.to_dict() for cmd in verify_result.commands],
                 )
+                retry_allowed = task.attempts <= task.retries
                 failed = self.queue.fail(
                     task.id,
                     f"verify_failed:{verify_result.reason}",
-                    retry=True,
+                    retry=retry_allowed,
                 )
                 if failed.state is TaskState.READY:
                     self._ledger(
@@ -994,6 +1095,9 @@ class Supervisor:
                 workspace,
                 base_head=base_head,
                 policy=self.policy,
+                pre_snapshot=pre_snapshot,
+                state_dir=self.store.state_dir,
+                expected_branch=expected_branch,
             )
             if commit_result.created:
                 self._ledger(
@@ -1044,25 +1148,41 @@ class Supervisor:
             )
             if commit_result.commit_present:
                 push_result = push_if_allowed(
-                    task, workspace, policy=self.policy
+                    task,
+                    workspace,
+                    policy=self.policy,
+                    expected_branch=expected_branch,
                 )
                 if push_result.attempted:
                     if push_result.pushed:
                         self._ledger(
-                            "push", task_id=task.id, branch=task.branch, ok=True
+                            "push",
+                            task_id=task.id,
+                            branch=expected_branch or task.branch,
+                            ok=True,
                         )
                     else:
                         self._ledger(
                             "push_failed",
                             task_id=task.id,
-                            branch=task.branch,
+                            branch=expected_branch or task.branch,
                             error=push_result.error,
                         )
+                        self._errors.append(
+                            f"push_failed:{task.id}:{push_result.error}"
+                        )
+                        self._model_indices.pop(task.id, None)
+                        self._save(
+                            status="running",
+                            current_task=None,
+                            running=False,
+                        )
+                        return "push_failed"
                 elif push_result.denied_reason:
                     self._ledger(
                         "push_skipped",
                         task_id=task.id,
-                        branch=task.branch,
+                        branch=expected_branch or task.branch,
                         reason=push_result.denied_reason,
                     )
             self._model_indices.pop(task.id, None)
@@ -1340,6 +1460,7 @@ class Supervisor:
                     "failed",
                     "blocked",
                     "missing_commit",
+                    "push_failed",
                     "stalled",
                 }
             try:
@@ -1628,7 +1749,7 @@ class Supervisor:
                     stop_reason=reason,
                     boundary_reached=boundary_reached,
                 )
-            if result in {"failed", "blocked", "missing_commit"}:
+            if result in {"failed", "blocked", "missing_commit", "push_failed"}:
                 had_failure = True
             self._save(status="running", current_task=None, running=False)
 

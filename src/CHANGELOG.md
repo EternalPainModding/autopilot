@@ -5,6 +5,57 @@ All notable changes to Autopilot. Autopilot began as a private tool (v0.1)
 that proved the approach in daily use; v0.2 is the clean, self-hosted,
 community-ready rewrite.
 
+## [0.2.1] — 2027-01-01
+
+Fixes every finding from three independent adversarial reviews (DeepSeek,
+Qwen, Solar) on the v0.2.0 codebase and GitHub page. Version bump to `0.2.1`.
+
+### Fixed (P0)
+
+- **Git safety:** refuse protected baseline branches (`main`/`master`) unless
+  `AUTOPILOT_ALLOW_PROTECTED_BRANCH=1`; check out/create `task.branch` before
+  work; stage only task-owned paths (never blind `git add -A`); leave
+  pre-existing dirty/untracked files alone; exclude the state directory even
+  inside the repository; verify the actual branch before commit and push.
+- **Verify fail-closed:** `verify: true` with empty `verify_commands` is a hard
+  failure unless verification is explicitly disabled (`verify: false` or
+  `AUTOPILOT_REQUIRE_VERIFY=0`).
+- **Provider/BYOK honesty:** OpenCode owns provider endpoint/auth
+  configuration; Autopilot's registry is metadata/status and forwards only the
+  model id plus an allowlisted environment. Resolved `{env:NAME}`
+  provider/profile values are no longer persisted into `state.json`.
+- **Cost cap:** unknown pre-claim estimates no longer block real OpenCode runs
+  by default; `AUTOPILOT_COST_CAP_REQUIRE_ESTIMATE=1` opts into fail-closed
+  pre-claim blocking; the cap is enforced on reported cost.
+
+### Fixed (P1/P2/P3)
+
+- **First run:** installer `opencode` preflight; `install.sh --dry-run` works
+  without PyYAML or `.venv`; docs standardize on `.venv/bin/autopilot` and
+  `autopilot run`; missing harness binary maps to exit `2`; `autopilot run`
+  without a tasks file exits `2`; `--version` added; clean-container CI
+  quickstart job; `.venv/bin/python` test command documented with the 21
+  system-Python skips.
+- **Failure/recovery semantics:** verify failure with 0 retries reports
+  `verify_failed` with command/output instead of `blocked`; push failure is a
+  non-success outcome (exit `1`); `autopilot retry` requeues blocked/failed
+  tasks; `autopilot stop` atomically marks queued tasks stopped; missing
+  `{env:NAME}` placeholders exit `2`; `--max-tasks` truncation and stall exit
+  codes documented and aligned.
+- **Secrets/STOP:** minimal allowlisted environment for harness and verify
+  commands; STOP documented and surfaced in CLI/TUI/README as cooperative (the
+  active task runs to completion and can commit).
+- **Docs/GitHub page:** README EN/DE rewritten and kept in sync with audience,
+  OpenCode/Aider/OpenHands relation, full-loop demo GIF (`docs/media/demo-loop.gif`),
+  limitations, exit codes, cooperative STOP, and real clone URL; 7 unreferenced
+  images removed; `.gitignore`, `CONTRIBUTING.md`, `SECURITY.md` added;
+  `PRODUCT_PLAN.md` corrected (no pre-push gate, no `prime-agent` adapter,
+  OpenCode runtime requirement); `src/RELEASE_READINESS.md` replaced with an
+  honest status/limitations page; internal docs labeled.
+- **Tests:** added `src/tests/test_release_v021.py` covering git safety,
+  fail-closed verify, cost cap, provider env allowlist/state masking, recovery,
+  push failure, first-run/CLI behavior, docs, and hygiene.
+
 ## [0.2.0] — 2027-01-01
 
 Released as tag `v0.2` in the private repository. Release-readiness evidence is

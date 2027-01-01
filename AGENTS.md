@@ -31,28 +31,38 @@ Concise guide for AI coding agents working in this repository. See
 - `config/supervision.json` — watchdog, health, alerts, and TUI defaults
 - `src/packaging/systemd/` — systemd user unit templates
 - `docs/` — product docs (`PRODUCT_QUICKSTART.md`, `PRODUCT_OPERATIONS.md`,
-  `PRODUCT_PLAN.md`, `PRODUCT_ROADMAP.md`) and screenshots under `docs/media/`
-- `src/NOTES.md`, `src/CHANGELOG.md`, `src/RELEASE_READINESS.md` — engineering
-  notes, changelog, and release evidence
+  `PRODUCT_PLAN.md`, `PRODUCT_ROADMAP.md`) and media under `docs/media/`
+- `src/CHANGELOG.md` — user-facing release notes
+- `src/NOTES.md`, `src/RELEASE_READINESS.md`, `src/CLEAN_ENV_VERIFICATION.md` —
+  internal engineering documents (not user-facing guides)
+- `CONTRIBUTING.md`, `SECURITY.md`, `.gitignore` — contribution/security
+  guidance and local hygiene
 
 ## Setup
 
 ```bash
 export AUTOPILOT_HOME="$PWD/.autopilot-state"   # writable state dir
-./src/install.sh --dry-run                      # preview
+./src/install.sh --dry-run                      # works without PyYAML/.venv
 ./src/install.sh                                # creates .venv from hashed lock
 ```
 
-- Requires Linux/WSL2/containers with `bash`, `git`, and Python 3.11+.
-- `src/install.sh` creates `.venv`, installs from `src/requirements.lock` with
-  `--require-hashes`, installs the checkout editable with `--no-deps`, creates
+- Requires Linux/WSL2/containers with `bash`, `git`, Python 3.11+, and (for
+  real runs) OpenCode (`opencode --version` or `AUTOPILOT_OPENCODE_BIN`).
+- `src/install.sh` runs an `opencode` preflight (warns if missing), creates
+  `.venv`, installs from `src/requirements.lock` with `--require-hashes`,
+  installs the checkout editable with `--no-deps`, creates
   `$AUTOPILOT_HOME/logs`, and verifies the CLI. It never reads or writes
-  secrets.
+  secrets. Use `.venv/bin/autopilot` explicitly or `source .venv/bin/activate`.
+- A missing harness binary on a real run is exit `2` with an actionable
+  message; `autopilot run` with no tasks file is also exit `2` (cron safety).
 - Optional flags: `--venv DIR`, `--home DIR`, `--tasks FILE`,
   `--with-systemd`, `--unit-dir DIR`.
 - Provider access is environment-only: set `PROVIDER_A_KEY` (or the name named
   by your provider config) and point `AUTOPILOT_PROVIDERS_CONFIG` at your
-  provider registry JSON; optionally `AUTOPILOT_MODEL_PROFILES`.
+  provider registry JSON; optionally `AUTOPILOT_MODEL_PROFILES`. Provider and
+  profile files are metadata/status only: OpenCode owns the actual provider
+  endpoint/auth config; Autopilot passes only the model id plus an allowlisted
+  environment (including provider env names from the registry).
 - Manual install alternative: `python3 -m venv .venv`,
   `.venv/bin/python -m pip install --require-hashes -r src/requirements.lock`,
   `.venv/bin/python -m pip install --no-deps -e .`.
@@ -77,37 +87,45 @@ bin/autopilot-watchdog.sh --loop 300 --state-dir "$AUTOPILOT_HOME" --tasks tasks
 .venv/bin/autopilot health --state-dir "$AUTOPILOT_HOME" --json
 .venv/bin/autopilot health --state-dir "$AUTOPILOT_HOME" --serve
 
-# Operator controls
+# Operator controls (STOP is cooperative: active task finishes and can commit)
+.venv/bin/autopilot --version
 .venv/bin/autopilot stop --state-dir "$AUTOPILOT_HOME" --reason "pause"
 .venv/bin/autopilot cost-brake --state-dir "$AUTOPILOT_HOME" --reason "budget"
 .venv/bin/autopilot restart-stalled --state-dir "$AUTOPILOT_HOME"
+.venv/bin/autopilot retry --state-dir "$AUTOPILOT_HOME"   # requeue blocked/failed
 
 # Release gate
 bin/autopilot-check                  # or: autopilot check --root .
-autopilot check --list               # list steps
-autopilot check --only lockfile,unit # run selected steps
+.venv/bin/autopilot check --list               # list steps
+.venv/bin/autopilot check --only lockfile,unit # run selected steps
 ```
 
 - The release gate prints `GATE: ALL GREEN` on success. It covers lockfile,
   supervision config, unit suite, CLI help/dry-run/real run, state assertions,
   watchdog, health endpoint, console entry point, TUI snapshot, and install
   dry-run.
-- Headless exit codes: `0` completed, `1` partial failure/blocked, `2` config
-  error, `3` cost stop, `4` STOP, `5` other error (including stalled).
+- Headless exit codes: `0` completed, `1` partial failure (failed/blocked
+  task, verify failure, push failure, or `--max-tasks` truncation with work
+  remaining), `2` config error (including missing tasks file, missing
+  `{env:NAME}` placeholder, or missing harness binary), `3` cost stop, `4`
+  STOP, `5` other error (including `stall_policy: end_run`; the default
+  `stop_process_group` stall fails/blocks the task and exits `1`).
 - The sample fixture intentionally fails its third task, so a real run exits
   `1`.
 
 ## Tests
 
 - The suite uses Python's standard-library `unittest` (not pytest).
-- Run the unit suite directly:
+- Run the full suite with the pinned deps (`.venv`):
 
   ```bash
-  PYTHONPATH=src python3 -m unittest discover -s src/tests
+  PYTHONPATH=src .venv/bin/python -m unittest discover -s src/tests
   ```
 
-- Current count: **359 tests** (`Ran 359 tests ... OK` with the pinned deps in
-  `.venv`).
+- Current count: **386 tests** (`Ran 386 tests ... OK` with the pinned deps in
+  `.venv`, zero skips). A system Python without Textual skips the optional
+  Textual tests (21 skips); use `.venv/bin/python` for the full zero-skip
+  suite.
 - Run the full release gate after changes: `bin/autopilot-check`.
 - CI (`.github/workflows/ci.yml`) installs from the hashed lock and runs
   `bin/autopilot-check` on pushes/PRs to `main`.
@@ -143,11 +161,28 @@ autopilot check --only lockfile,unit # run selected steps
   STOP, tasks, repositories, or secrets.
 - **Never commit secrets** (API keys, `.env` files, tokens). Use env vars and
   `{env:NAME}` placeholders only.
-- **Branches:** `main` is the release branch; `experimental` is the development
-  branch. Autonomous runs refuse `main`/`master` as a baseline `branch` in
-  `tasks.yaml`.
+- **Branches/git safety:** `main` is the release branch. Runs refuse protected
+  baseline branches (`main`/`master`) unless
+  `AUTOPILOT_ALLOW_PROTECTED_BRANCH=1`; the task branch is checked out/created
+  before work. Commits stage only task-owned paths (never blind `git add -A`),
+  leave pre-existing dirty/untracked files alone, and exclude the state
+  directory even inside the repo. The actual branch is re-checked before
+  commit/push; push failures are non-success (exit `1`).
 - **Health bind:** defaults to `127.0.0.1:18765` (not a common dev/proxy port).
   Override only explicitly via `--host`/`--port` or
   `AUTOPILOT_HEALTH_HOST`/`AUTOPILOT_HEALTH_PORT`.
-- **STOP:** blocks new claims and is honored by the watchdog; the watchdog never
-  clears STOP. A cost brake stops paid work and is observable in state/ledger.
+- **STOP:** cooperative — blocks new claims, atomically marks queued tasks
+  stopped, and the active task runs to completion and can commit. The watchdog
+  never clears STOP. A cost brake stops paid work and is observable in
+  state/ledger.
+- **Cost cap:** `AUTOPILOT_MAX_TASK_COST_USD` is enforced on reported cost.
+  Unknown pre-claim estimates are allowed by default (OpenCode has no reliable
+  estimate); `AUTOPILOT_COST_CAP_REQUIRE_ESTIMATE=1` opts into fail-closed
+  pre-claim blocking.
+- **Verify fail-closed:** `verify: true` with empty `verify_commands` fails
+  unless verification is explicitly disabled (`verify: false` or
+  `AUTOPILOT_REQUIRE_VERIFY=0`).
+- **Secrets:** resolved `{env:NAME}` provider/profile values are not persisted
+  into `state.json`; harness and verify children get a minimal allowlisted
+  environment (provider env names from the registry are forwarded to the
+  harness only).

@@ -75,6 +75,30 @@ if sys.version_info < (3, 11):
     raise SystemExit("install.sh: Python 3.11+ is required")
 PY
 
+# First-run preflight: OpenCode is the default harness runtime.
+OPENCODE_BIN="${AUTOPILOT_OPENCODE_BIN:-opencode}"
+opencode_ok=0
+if [[ "$OPENCODE_BIN" == */* ]]; then
+  if [[ -x "$OPENCODE_BIN" ]]; then
+    opencode_ok=1
+  fi
+elif command -v "$OPENCODE_BIN" >/dev/null 2>&1; then
+  opencode_ok=1
+fi
+if [[ "$opencode_ok" -eq 1 ]]; then
+  opencode_version=""
+  if command -v timeout >/dev/null 2>&1; then
+    opencode_version="$(timeout 5 "$OPENCODE_BIN" --version 2>&1 | head -n1 || true)"
+  else
+    opencode_version="$("$OPENCODE_BIN" --version 2>&1 | head -n1 || true)"
+  fi
+  log "opencode preflight: ok ($OPENCODE_BIN${opencode_version:+: $opencode_version})"
+else
+  log "opencode preflight: WARN opencode not found ($OPENCODE_BIN)"
+  log "  install OpenCode (so 'opencode --version' works) or set AUTOPILOT_OPENCODE_BIN;"
+  log "  the deterministic stub harness and dry-run smoke work without it."
+fi
+
 render_unit() {
   local template="$1" dest="$2"
   "$PYTHON_BIN" - "$template" "$dest" \
@@ -185,13 +209,20 @@ fi
 # Post-install verification (also used by --dry-run without installing).
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
-if [[ -x "$VENV/bin/autopilot" ]]; then
+if [[ -x "$VENV/bin/autopilot" && -x "$VENV/bin/python" ]]; then
   CLI=("$VENV/bin/autopilot")
+  CHECK_PY="$VENV/bin/python"
 else
   export PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
   CLI=("$PYTHON_BIN" -m autopilot.cli.main)
+  CHECK_PY="$PYTHON_BIN"
 fi
 "${CLI[@]}" --help >/dev/null
-"${CLI[@]}" run --dry-run --tasks "$ROOT/src/tests/fixtures/sample-tasks.yaml" --state-dir "$TMP/dry-state" >/dev/null
+"${CLI[@]}" --version >/dev/null
+if "$CHECK_PY" -c 'import yaml' >/dev/null 2>&1; then
+  "${CLI[@]}" run --dry-run --tasks "$ROOT/src/tests/fixtures/sample-tasks.yaml" --state-dir "$TMP/dry-state" >/dev/null
+else
+  log "dry-run check: PyYAML unavailable in $CHECK_PY; skipped tasks dry-run (full install provides it)"
+fi
 log "post-install check ok"
 log "Done. Secrets/config were never touched."

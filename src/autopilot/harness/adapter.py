@@ -8,7 +8,7 @@ or verification/commit/push policy.
 
 Adapter contract
 ----------------
-Every harness (OpenCode, prime-agent, a test stub, ...) implements
+Every harness (OpenCode, a test stub, or an extension adapter) implements
 ``HarnessAdapter``:
 
 * ``start(task, workspace)`` — start the agent for ``task`` inside
@@ -87,7 +87,7 @@ class HarnessResult:
 
 
 class HarnessAdapter(ABC):
-    """Contract for any coding-agent harness (OpenCode, prime-agent, ...)."""
+    """Contract for any coding-agent harness (OpenCode, stub, or an extension)."""
 
     name: str = "unnamed"
 

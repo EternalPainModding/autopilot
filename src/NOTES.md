@@ -1,4 +1,6 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
+
+> **Internal engineering document.** Not a user-facing guide; see README.md and docs/PRODUCT_*.md.
 # R1 Scaffold Notes — Assumptions & Ambiguity Resolutions
 
 Historical engineering notes for the v0.2 rewrite rounds. Current release

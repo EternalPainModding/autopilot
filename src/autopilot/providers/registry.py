@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Provider registry; configuration names environment variables, not keys.
 
+Metadata/status only: OpenCode owns the actual provider endpoint/auth runtime
+configuration; Autopilot selects the model id and forwards an allowlisted
+environment including the env var names declared here.
+
 Plan section: 6 (BYOK & Provider Ecosystem, secrets environment-only) and
 section 3 (provider-agnostic, BYOK default).
 Boundary: stdlib plus ``autopilot.core.errors`` only; never harness/queue/TUI.
@@ -131,9 +135,10 @@ class ProviderSpec:
     timeout_s: float = 30.0
     compatibility_notes: str = ""
     headers_env: dict[str, str] = field(default_factory=dict)
+    public_fields: dict[str, Any] = field(default_factory=dict)
 
     def to_public_dict(self) -> dict[str, Any]:
-        return {
+        data = {
             "name": self.name,
             "base_url": self.base_url,
             "api_key_env": self.api_key_env,
@@ -143,6 +148,8 @@ class ProviderSpec:
             "compatibility_notes": self.compatibility_notes,
             "headers_env": dict(self.headers_env),
         }
+        data.update(self.public_fields)
+        return data
 
 
 def resolve_api_key(
@@ -235,6 +242,17 @@ class ProviderRegistry:
         if not isinstance(data, Mapping):
             raise ConfigError("providers config must be a mapping")
         resolved = resolve_env_placeholders(data, env, context="providers config")
+        raw_entries: dict[str, Mapping[str, Any]] = {}
+        raw_source = data.get("providers", []) if isinstance(data, Mapping) else []
+        if isinstance(raw_source, Mapping):
+            for raw_name, raw_spec in raw_source.items():
+                if isinstance(raw_spec, Mapping):
+                    name_key = str(raw_spec.get("name") or raw_name)
+                    raw_entries[name_key] = raw_spec
+        elif isinstance(raw_source, list):
+            for raw_spec in raw_source:
+                if isinstance(raw_spec, Mapping) and raw_spec.get("name"):
+                    raw_entries[str(raw_spec["name"])] = raw_spec
         registry = cls()
         bad_root = {
             str(field)
@@ -348,6 +366,24 @@ class ProviderRegistry:
             if not math.isfinite(timeout_s):
                 raise ConfigError(f"provider {name}: timeout_s must be positive")
             base_url = _validate_base_url(spec.get("base_url"), name or "<unnamed>")
+            public_fields: dict[str, Any] = {}
+            raw_spec = raw_entries.get(name)
+            if isinstance(raw_spec, Mapping):
+                for field_name in (
+                    "base_url",
+                    "default_model_profile",
+                    "compatibility_notes",
+                ):
+                    raw_value = raw_spec.get(field_name)
+                    if isinstance(raw_value, str) and "{env:" in raw_value:
+                        public_fields[field_name] = raw_value
+                raw_caps = raw_spec.get("capabilities")
+                if isinstance(raw_caps, list) and any(
+                    isinstance(item, str) and "{env:" in item for item in raw_caps
+                ):
+                    public_fields["capabilities"] = [
+                        str(item) for item in raw_caps
+                    ]
             registry.register(
                 ProviderSpec(
                     name=name,
@@ -358,6 +394,7 @@ class ProviderRegistry:
                     timeout_s=timeout_s,
                     compatibility_notes=str(spec.get("compatibility_notes") or ""),
                     headers_env={str(k): str(v) for k, v in headers_env.items()},
+                    public_fields=public_fields,
                 )
             )
         return registry

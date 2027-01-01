@@ -101,6 +101,8 @@ def _make_env(tmp: Path, tasks: list[Task], **kwargs):
     for task in tasks:
         if task.repo is None:
             task.repo = str(repo)
+        if task.verify is None and not task.verify_commands:
+            task.verify = False
     store = StateStore(tmp / "state")
     ledger = Ledger(store.ledger_path)
     queue = Queue(tasks, ledger=ledger, stop_after=kwargs.pop("stop_after", None))
@@ -162,9 +164,9 @@ class SupervisorHappyPathTests(unittest.TestCase):
             report = supervisor.run()
             self.assertEqual(report.outcome, RunOutcome.PARTIAL_FAILURE)
             task = queue.get("t1")
-            self.assertEqual(task.state, TaskState.BLOCKED)
+            self.assertEqual(task.state, TaskState.FAILED)
             self.assertEqual(task.attempts, 2)
-            self.assertEqual(task.last_error, "retries_exhausted")
+            self.assertTrue((task.last_error or "").startswith("verify_failed:"))
             kinds = _ledger_kinds(ledger)
             self.assertEqual(kinds.count("verify_failed"), 2)
             self.assertEqual(kinds.count("retry"), 1)
@@ -193,7 +195,7 @@ class SupervisorHappyPathTests(unittest.TestCase):
             )
             report = supervisor.run()
             self.assertEqual(report.outcome, RunOutcome.PARTIAL_FAILURE)
-            self.assertEqual(queue.get("a").state, TaskState.BLOCKED)
+            self.assertEqual(queue.get("a").state, TaskState.FAILED)
             self.assertEqual(queue.get("b").state, TaskState.BLOCKED)
             self.assertIn("dependency_failed:a", queue.get("b").last_error or "")
             self.assertNotIn("start", [e.get("kind") for e in ledger.read_all() if e.get("task_id") == "b"])
@@ -340,7 +342,9 @@ class SupervisorCostTests(unittest.TestCase):
     def test_cost_cap_unknown_estimate_blocks_before_claim(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-            policy = Policy(max_task_cost_usd=0.10)
+            policy = Policy(
+                max_task_cost_usd=0.10, require_cost_estimate=True
+            )
             supervisor, queue, store, ledger = _make_env(
                 tmp_path,
                 [Task(id="t1", model="provider-a/model-a", commit_required=False)],
@@ -566,7 +570,9 @@ class SupervisorCommitTests(unittest.TestCase):
     def _git_repo(self, root: Path) -> Path:
         repo = root / "repo"
         repo.mkdir()
-        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        subprocess.run(
+            ["git", "init", "-q", "-b", "experimental"], cwd=repo, check=True
+        )
         subprocess.run(
             ["git", "config", "user.name", "Test User"], cwd=repo, check=True
         )

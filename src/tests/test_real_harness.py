@@ -108,7 +108,13 @@ print(json.dumps({"type": "result", "cost_usd": 0.0123, "usage": {"input_tokens"
 """,
             )
             harness = RealOpenCodeHarness(
-                str(binary), env={"CUSTOM_FLAG": "{env:FLAG_VALUE}"}
+                str(binary),
+                env={"CUSTOM_FLAG": "{env:FLAG_VALUE}"},
+                env_allowlist=(
+                    "FAKE_ARGS_FILE",
+                    "FAKE_ENV_FILE",
+                    "FAKE_SECRET_LINE",
+                ),
             )
             self.assertIsInstance(harness, OpenCodeProcessHarness)
             with mock.patch.dict(
@@ -231,7 +237,11 @@ pathlib.Path(os.environ["FAKE_PID_FILE"]).write_text(
 time.sleep(60)
 """,
             )
-            harness = RealOpenCodeHarness(str(binary), termination_grace_s=2.0)
+            harness = RealOpenCodeHarness(
+                str(binary),
+                env_allowlist=("FAKE_PID_FILE",),
+                termination_grace_s=2.0,
+            )
             with mock.patch.dict(os.environ, {"FAKE_PID_FILE": str(pid_file)}, clear=False):
                 harness.start(
                     Task(id="t1", model="provider-a/model-a", prompt="sleep"), workspace
@@ -280,6 +290,7 @@ print(json.dumps({"cost_usd": 0.02, "usage": {"prompt_tokens": 7, "completion_to
                 model="provider-a/model-a",
                 prompt="do work",
                 commit_required=False,
+                verify=False,
                 harness="opencode",
             )
             queue = Queue([task], ledger=ledger)
@@ -288,7 +299,10 @@ print(json.dumps({"cost_usd": 0.02, "usage": {"prompt_tokens": 7, "completion_to
                 store,
                 ledger,
                 Policy(state_dir=state_dir),
-                harness_factory=task_harness_factory(default="opencode"),
+                harness_factory=task_harness_factory(
+                    default="opencode",
+                    env_allowlist=("FAKE_LEDGER_SECRET",),
+                ),
                 poll_interval_s=0.01,
             )
             with mock.patch.dict(

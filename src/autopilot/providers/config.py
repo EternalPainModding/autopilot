@@ -84,11 +84,12 @@ def _status_row(spec: ProviderSpec, env: Mapping[str, str]) -> dict[str, Any]:
         status = "configured"
     else:
         status = "missing_key"
+    public = spec.to_public_dict()
     return {
         "name": spec.name,
         "status": status,
-        "base_url": spec.base_url,
+        "base_url": public["base_url"],
         "api_key_env": spec.api_key_env,
-        "default_model_profile": spec.default_model_profile,
-        "capabilities": list(spec.capabilities),
+        "default_model_profile": public["default_model_profile"],
+        "capabilities": list(public["capabilities"]),
     }

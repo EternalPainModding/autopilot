@@ -48,7 +48,7 @@ def _write_tasks(path: Path, *, commit_required: bool = False, extra: str = "") 
     path.write_text(
         "version: 2\n"
         "defaults:\n"
-        "  repo: .\n"
+        "  repo: src/tests/fixtures/demo-repo\n"
         "  branch: experimental\n"
         "  model: provider-a/model-a\n"
         "  harness: stub\n"
@@ -111,7 +111,7 @@ class CliHeadlessTests(unittest.TestCase):
             by_id = {task["id"]: task for task in state["tasks"]}
             self.assertEqual(by_id["t1"]["state"], "done")
             self.assertEqual(by_id["t2"]["state"], "done")
-            self.assertEqual(by_id["t3"]["state"], "blocked")
+            self.assertEqual(by_id["t3"]["state"], "failed")
             self.assertEqual(state["stop_reason"], "stop_after:t3")
             ledger = Ledger(state_dir / "ledger.jsonl")
             kinds = [event["kind"] for event in ledger.read_all()]
@@ -160,7 +160,10 @@ class CliHeadlessTests(unittest.TestCase):
             code, out, err = _run_cli(
                 ["run", "--tasks", str(tasks), "--state-dir", str(state_dir)],
                 str(state_dir),
-                extra_env={"AUTOPILOT_MAX_TASK_COST_USD": "0.10"},
+                extra_env={
+                    "AUTOPILOT_MAX_TASK_COST_USD": "0.10",
+                    "AUTOPILOT_COST_CAP_REQUIRE_ESTIMATE": "1",
+                },
             )
             self.assertEqual(code, int(ExitCode.COST_STOP), err)
             self.assertIn("outcome=cost_stopped", out)
@@ -210,7 +213,7 @@ class CliHeadlessTests(unittest.TestCase):
             tasks.write_text(
                 "version: 2\n"
                 "defaults:\n"
-                "  repo: .\n"
+                "  repo: src/tests/fixtures/demo-repo\n"
                 "  branch: experimental\n"
                 "  model: profile-a\n"
                 "  harness: stub\n"
@@ -292,7 +295,7 @@ class CliHeadlessTests(unittest.TestCase):
             tasks.write_text(
                 "version: 2\n"
                 "defaults:\n"
-                "  repo: .\n"
+                "  repo: src/tests/fixtures/demo-repo\n"
                 "  branch: experimental\n"
                 "  model: provider-a/model-a\n"
                 "  harness: stub\n"

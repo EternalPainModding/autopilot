@@ -133,7 +133,7 @@ class QueueTransitionTests(unittest.TestCase):
                 queue.claim("a", policy=policy)
 
     def test_cost_cap_blocks_claim_and_keeps_task_ready(self):
-        policy = Policy(max_task_cost_usd=0.10)
+        policy = Policy(max_task_cost_usd=0.10, require_cost_estimate=True)
         queue = _queue(Task(id="a"))
         with self.assertRaises(CostCapExceeded):
             queue.claim("a", policy=policy, cost_estimate_usd=0.11)

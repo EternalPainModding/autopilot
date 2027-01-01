@@ -15,6 +15,7 @@ from enum import IntEnum
 from pathlib import Path
 from typing import Sequence
 
+from autopilot import __version__
 from autopilot.core.errors import AutopilotError, ConfigError
 from autopilot.core.ledger import Ledger, cost_summary
 from autopilot.core.policy import Policy
@@ -34,16 +35,17 @@ from autopilot.supervision.health import (
     resolve_health_bind,
     serve_health,
 )
+from autopilot.harness.factory import preflight_harness
 from autopilot.supervisor import RunOutcome, Supervisor, task_harness_factory
 from .check import run_check_command
 from .controls import (
     OperatorControls,
     apply_cost_brake,
     apply_restart_stalled,
+    apply_retry_blocked,
     apply_stop,
     record_stop_effect,
 )
-from .registry import load_registry
 
 
 class ExitCode(IntEnum):
@@ -120,8 +122,14 @@ def cmd_run(args: argparse.Namespace) -> int:
     if tasks_path is None and Path("tasks.yaml").exists():
         tasks_path = Path("tasks.yaml")
     if tasks_path is None:
-        print("autopilot run: no tasks file found; nothing to do")
-        return int(ExitCode.OK)
+        print(
+            "autopilot run: no tasks file found "
+            "(pass --tasks or create ./tasks.yaml)",
+            file=sys.stderr,
+        )
+        return int(ExitCode.CONFIG_ERROR)
+    from .registry import load_registry
+
     registry = load_registry(tasks_path)
     if args.dry_run:
         queue = Queue(registry.tasks, stop_after=registry.stop_after)
@@ -144,6 +152,27 @@ def cmd_run(args: argparse.Namespace) -> int:
         return int(ExitCode.OK)
 
     providers, profiles = _load_provider_layers(args)
+    default_harness = getattr(args, "harness", None) or "opencode"
+    preflight_harness(
+        registry.tasks,
+        default=default_harness,
+        endless_harness=(
+            (registry.endless.harness or default_harness)
+            if getattr(registry.endless, "enabled", False)
+            else None
+        ),
+    )
+    provider_env_names = sorted(
+        {
+            name
+            for spec in providers.all()
+            for name in (
+                ([spec.api_key_env] if spec.api_key_env else [])
+                + list((spec.headers_env or {}).values())
+            )
+            if name
+        }
+    )
     ledger = Ledger(store.ledger_path)
     queue = Queue(
         registry.tasks,
@@ -162,7 +191,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         providers=providers,
         profiles=profiles,
         harness_factory=task_harness_factory(
-            default=getattr(args, "harness", None) or "opencode"
+            default=default_harness,
+            env_allowlist=provider_env_names,
         ),
         lease_ttl_s=registry.defaults.lease_seconds,
         max_tasks=args.max_tasks,
@@ -316,10 +346,26 @@ def cmd_restart_stalled(args: argparse.Namespace) -> int:
     return _cmd_control(args, "restart_stalled")
 
 
+def cmd_retry(args: argparse.Namespace) -> int:
+    state_dir = _resolve_state_dir(args.state_dir)
+    result = apply_retry_blocked(
+        state_dir,
+        task_id=getattr(args, "task", None),
+        reason=str(getattr(args, "reason", "") or "operator retry"),
+    )
+    print(result.message)
+    return int(ExitCode.OK if result.ok else ExitCode.ERROR)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="autopilot",
         description="Autopilot: supervised, provider-agnostic coding-agent orchestration.",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"autopilot {__version__}",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -385,6 +431,14 @@ def build_parser() -> argparse.ArgumentParser:
     restart.add_argument("--state-dir", help="state directory (default: $AUTOPILOT_HOME)")
     restart.add_argument("--reason", default="operator restart")
     restart.set_defaults(func=cmd_restart_stalled)
+
+    retry = sub.add_parser(
+        "retry", help="requeue blocked/failed tasks so a rerun processes them"
+    )
+    retry.add_argument("--state-dir", help="state directory (default: $AUTOPILOT_HOME)")
+    retry.add_argument("--task", default=None, help="specific task id to requeue")
+    retry.add_argument("--reason", default="operator retry")
+    retry.set_defaults(func=cmd_retry)
 
     health = sub.add_parser(
         "health", help="print or serve the minimal local health endpoint"

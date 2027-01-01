@@ -530,7 +530,9 @@ class ResidualFixesR17Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"
             repo.mkdir()
-            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(
+                ["git", "init", "-q", "-b", "experimental"], cwd=repo, check=True
+            )
             subprocess.run(
                 ["git", "config", "user.name", "Test User"],
                 cwd=repo,
@@ -838,8 +840,10 @@ class ResidualFixesR17Tests(unittest.TestCase):
             with self.subTest(estimate=estimate, spent=spent):
                 with self.assertRaises(Exception):
                     policy.check_cost("t1", estimate, spent)
+        policy.check_cost("t1", None, 0.0)
+        strict = Policy(max_task_cost_usd=1.0, require_cost_estimate=True)
         with self.assertRaises(Exception):
-            policy.check_cost("t1", None, 0.0)
+            strict.check_cost("t1", None, 0.0)
         huge_policy = Policy(max_task_cost_usd=float(sys.maxsize))
         huge_policy.check_cost("t1", 1.0, 0.0)
 

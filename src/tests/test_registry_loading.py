@@ -35,7 +35,7 @@ class RegistryLoadingTests(unittest.TestCase):
         self.assertEqual(registry.task_ids(), ["t1", "t2", "t3"])
         t1 = registry.get("t1")
         self.assertEqual(t1.title, "Stub task one")
-        self.assertEqual(t1.repo, ".")
+        self.assertEqual(t1.repo, "src/tests/fixtures/demo-repo")
         self.assertEqual(t1.branch, "experimental")
         self.assertEqual(t1.model, "provider-a/model-a")
         self.assertEqual(

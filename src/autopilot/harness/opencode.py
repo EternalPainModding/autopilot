@@ -21,6 +21,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from autopilot.core.env import minimal_env
 from autopilot.core.errors import ConfigError
 from autopilot.core.models import Task
 from .adapter import HarnessAdapter, HarnessEvent, HarnessResult, HarnessStatus
@@ -255,6 +256,12 @@ class RealOpenCodeHarness(HarnessAdapter):
     policy stop the entire agent process tree as one unit. Output is streamed
     line-by-line, redacted before leaving the adapter, and parsed for optional
     cost/token usage evidence.
+
+    Provider configuration (endpoints, keys, headers) is owned by OpenCode
+    itself (its own config/env); Autopilot only selects the model id and
+    forwards an allowlisted environment plus explicitly named provider env
+    variables. Autopilot's provider registry is metadata/status, not a
+    runtime proxy.
     """
 
     name = "opencode"
@@ -266,6 +273,7 @@ class RealOpenCodeHarness(HarnessAdapter):
         extra_args: Sequence[str] = (),
         env: Mapping[str, Any] | None = None,
         env_source: Mapping[str, str] | None = None,
+        env_allowlist: Sequence[str] = (),
         termination_grace_s: float = 5.0,
         output_limit: int = 1000,
     ) -> None:
@@ -273,6 +281,7 @@ class RealOpenCodeHarness(HarnessAdapter):
         self.extra_args = tuple(str(arg) for arg in extra_args)
         self.env = dict(env or {})
         self.env_source = env_source
+        self.env_allowlist = tuple(str(name) for name in env_allowlist if name)
         self.termination_grace_s = float(termination_grace_s)
         self.output_limit = int(output_limit)
         self._status = HarnessStatus.IDLE
@@ -300,6 +309,10 @@ class RealOpenCodeHarness(HarnessAdapter):
 
     # -- adapter contract -------------------------------------------------
     def estimate_cost(self, task: Task, model: str | None = None) -> float | None:
+        # OpenCode does not expose a reliable pre-run price estimate. Unknown
+        # is allowed by default; the post-run reported cost still enforces the
+        # cap, and AUTOPILOT_COST_CAP_REQUIRE_ESTIMATE=1 opts into fail-closed
+        # pre-claim blocking.
         return None
 
     def start(self, task: Task, workspace: Path) -> None:
@@ -357,7 +370,11 @@ class RealOpenCodeHarness(HarnessAdapter):
             argv.extend(extra_args)
         argv.append(prompt)
 
-        child_env = dict(env_source)
+        child_env = minimal_env(
+            env_source,
+            extra_names=self.env_allowlist,
+            prefixes=("OPENCODE_",),
+        )
         child_env.update(resolved_env)
         self._status = HarnessStatus.RUNNING
         try:

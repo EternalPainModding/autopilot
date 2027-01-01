@@ -7,7 +7,16 @@ loadable as context), per project convention.
 Current-release status and evidence live in `src/RELEASE_READINESS.md`; the 0.2
 build spec is `docs/PRODUCT_PLAN.md`.
 
-## 0.2 — current (released privately as v0.2)
+## 0.2.1 — current (review-fix release)
+
+Fixes all findings from three independent adversarial reviews: git safety
+(protected branch refusal, task-branch checkout, task-owned staging, state-dir
+exclusion), fail-closed verification, honest BYOK/provider ownership and env
+allowlisting, non-bricking cost caps, first-run/opencode preflight and
+`.venv/bin/autopilot` docs, recovery (`autopilot retry`), atomic STOP state,
+push-failure exit semantics, and an honest GitHub page/status page.
+
+## 0.2 — prior release (v0.2)
 
 Terminal-first, provider-agnostic coding-agent orchestration:
 
@@ -22,8 +31,8 @@ Terminal-first, provider-agnostic coding-agent orchestration:
 - DoD (plan §15): 11/12 items verified with evidence; the only open item is the
   independent second-user clean-machine validation (the human gate before a
   public release).
-- Version `0.2.0`. Released as private tag `v0.2`; public release pending
-  second-user validation.
+- Version `0.2.0` (superseded by 0.2.1). Released as private tag `v0.2`;
+  public release pending second-user validation.
 
 ## 0.3 — milestone (FUTURE; not current scope)
 

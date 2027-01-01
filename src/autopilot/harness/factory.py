@@ -10,12 +10,14 @@ provider/queue/TUI imports and no legacy code.
 from __future__ import annotations
 
 import os
-from typing import Any, Callable, Mapping
+import shutil
+from pathlib import Path
+from typing import Any, Callable, Iterable, Mapping
 
 from autopilot.core.errors import ConfigError
 from autopilot.core.models import Task
 from .adapter import HarnessAdapter
-from .opencode import OpenCodeHarness, RealOpenCodeHarness
+from .opencode import OpenCodeHarness, RealOpenCodeHarness, _resolve_placeholders
 
 _STUB_NAMES = frozenset({"stub", "fake", "opencode-stub", "opencode_stub"})
 _REAL_NAMES = frozenset(
@@ -30,6 +32,7 @@ def create_harness(
     binary: str | None = None,
     env: Mapping[str, str] | None = None,
     stub_options: Mapping[str, Any] | None = None,
+    env_allowlist: tuple[str, ...] | list[str] = (),
 ) -> HarnessAdapter:
     """Create an adapter by name; unknown harness names are config errors."""
     selected = (name or default or "opencode").strip().lower()
@@ -87,7 +90,10 @@ def create_harness(
             or source.get("AUTOPILOT_OPENCODE_BIN")
             or "opencode"
         )
-        return RealOpenCodeHarness(binary=resolved_binary)
+        return RealOpenCodeHarness(
+            binary=resolved_binary,
+            env_allowlist=tuple(env_allowlist),
+        )
     raise ConfigError(f"unsupported harness: {selected}")
 
 
@@ -96,6 +102,7 @@ def task_harness_factory(
     default: str = "opencode",
     binary: str | None = None,
     env: Mapping[str, str] | None = None,
+    env_allowlist: tuple[str, ...] | list[str] = (),
 ) -> Callable[[Task], HarnessAdapter]:
     """Build a Supervisor harness factory honoring per-task overrides."""
 
@@ -120,9 +127,48 @@ def task_harness_factory(
             binary=binary,
             env=env,
             stub_options=stub_options,
+            env_allowlist=tuple(env_allowlist),
         )
 
     return factory
 
 
-__all__ = ["create_harness", "task_harness_factory"]
+def preflight_harness(
+    tasks: Iterable[Task],
+    *,
+    default: str = "opencode",
+    binary: str | None = None,
+    env: Mapping[str, str] | None = None,
+    endless_harness: str | None = None,
+) -> None:
+    """Fail fast with a config error when the real harness binary is missing."""
+    source = env if env is not None else os.environ
+    selected_names: list[str] = []
+    for task in tasks:
+        name = (task.harness or default or "opencode").strip().lower()
+        if name in _REAL_NAMES:
+            selected_names.append(name)
+    if endless_harness is not None:
+        name = (endless_harness or default or "opencode").strip().lower()
+        if name in _REAL_NAMES:
+            selected_names.append(name)
+    if not selected_names:
+        return
+    raw_binary = binary or source.get("AUTOPILOT_OPENCODE_BIN") or "opencode"
+    resolved = _resolve_placeholders(
+        str(raw_binary), source, context="AUTOPILOT_OPENCODE_BIN"
+    )
+    if os.sep in resolved or (os.altsep and os.altsep in resolved):
+        candidate = Path(resolved).expanduser()
+        ok = candidate.is_file() and os.access(candidate, os.X_OK)
+    else:
+        ok = shutil.which(resolved) is not None
+    if not ok:
+        raise ConfigError(
+            f"opencode binary not found: {resolved!r}. Install OpenCode so "
+            "`opencode --version` works, set AUTOPILOT_OPENCODE_BIN to its "
+            "path, or use `harness: stub` for tests/demos."
+        )
+
+
+__all__ = ["create_harness", "preflight_harness", "task_harness_factory"]

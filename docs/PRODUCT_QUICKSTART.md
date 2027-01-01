@@ -7,25 +7,32 @@ architecture, supervision, configuration, and recovery detail see
 
 ## 1. Install
 
-Prerequisites: Linux/WSL2/container with `bash`, `git`, and Python 3.11+.
+Prerequisites: Linux/WSL2/container with `bash`, `git`, Python 3.11+, and — for
+real runs — the OpenCode CLI (`opencode --version`) or
+`AUTOPILOT_OPENCODE_BIN`. The installer runs an `opencode` preflight and warns
+if it is missing; tests and the deterministic `stub` harness work without it.
 
 ```bash
-git clone <your-repo-url> autopilot
+git clone https://github.com/EternalPainModding/autopilot.git autopilot
 cd autopilot
 export AUTOPILOT_HOME="$PWD/.autopilot-state"
-./src/install.sh --dry-run
+./src/install.sh --dry-run   # works without PyYAML or .venv
 ./src/install.sh
 ```
 
-The installer creates `.venv`, installs the hashed lock
-(`src/requirements.lock`) with `pip --require-hashes`, installs the checkout
-editable with `--no-deps`, creates `$AUTOPILOT_HOME/logs`, and verifies the CLI.
-It never touches secrets. Supervision defaults live in
-`config/supervision.json` (watchdog interval/failure bound, health host/port,
-alert dedupe window and delivery hooks); override the path with
-`AUTOPILOT_SUPERVISION_CONFIG` or place `supervision.json` in
-`$AUTOPILOT_HOME`. The health server defaults to `127.0.0.1:18765` to avoid
-common dev/proxy port collisions. To remove the venv and generated systemd units later:
+The installer checks Python 3.11+, runs the OpenCode preflight, creates
+`.venv`, installs the hashed lock (`src/requirements.lock`) with
+`pip --require-hashes`, installs the checkout editable with `--no-deps`,
+creates `$AUTOPILOT_HOME/logs`, and verifies the CLI. It never touches
+secrets. Use `.venv/bin/autopilot` explicitly or `source .venv/bin/activate`
+(bare `autopilot` is not on `PATH`).
+
+Supervision defaults live in `config/supervision.json` (watchdog
+interval/failure bound, health host/port, alert dedupe window and delivery
+hooks); override the path with `AUTOPILOT_SUPERVISION_CONFIG` or place
+`supervision.json` in `$AUTOPILOT_HOME`. The health server defaults to
+`127.0.0.1:18765` to avoid common dev/proxy port collisions. To remove the
+venv and generated systemd units later:
 
 ```bash
 ./src/uninstall.sh --dry-run
@@ -34,8 +41,12 @@ common dev/proxy port collisions. To remove the venv and generated systemd units
 
 ## 2. Configure provider access (BYOK, env-only)
 
-Secrets live in your process environment only. Put a provider registry JSON
-where you want and point `AUTOPILOT_PROVIDERS_CONFIG` at it:
+Secrets live in your process environment only. Provider and model-profile
+files are validation/status metadata; they name environment variables and
+`{env:NAME}` placeholders, never key values. **OpenCode owns the actual
+provider endpoint and auth configuration** (its own config/env). Autopilot
+selects the model id and forwards a minimal allowlisted environment plus the
+provider env variable names named in your registry.
 
 ```bash
 export PROVIDER_A_KEY="<your-api-key>"
@@ -76,7 +87,8 @@ profile requires `source` attribution; unknown keys and unscoped
 
 For a local OpenAI-compatible server, use its URL and omit `api_key_env` (the
 provider status becomes `no_key_required`). No provider is hard-coded as the
-default.
+default. Resolved `{env:NAME}` values are never persisted into `state.json` or
+the ledger.
 
 ## 3. Write `tasks.yaml` v2
 
@@ -85,7 +97,7 @@ version: 2
 
 defaults:
   repo: <your-repo>
-  branch: experimental
+  branch: work/autopilot
   model: profile-a
   harness: opencode
   verify: true
@@ -113,20 +125,25 @@ tasks:
 Key fields:
 
 - `id`, `title`, `prompt` — task identity and instruction text.
-- `repo`, `branch` — workspace checkout and branch. Autonomous runs refuse
-  `main`/`master` as the baseline branch.
+- `repo`, `branch` — workspace checkout and branch. Autopilot checks out or
+  creates `branch` before work and refuses protected baselines (`main`/`master`)
+  unless `AUTOPILOT_ALLOW_PROTECTED_BRANCH=1` is set explicitly.
 - `model`, `fallback_model` — profile name or `provider/model` id, plus an
   ordered comma-separated fallback chain. Fallback applies only to classified
   transient failures (rate limit, quota/credit, timeout, unavailable
   capability), never to auth/config errors.
 - `deps` — task ids that must complete first; missing/failed deps block the
   dependent with a clear reason.
-- `verify_commands` — shell commands run in the workspace before commit. Any
-  non-zero exit fails verification and retries per `retries`.
+- `verify_commands` — shell commands run in the workspace before commit with a
+  minimal allowlisted environment. Any non-zero exit fails verification.
+  Verification is fail-closed: `verify: true` with empty `verify_commands` is
+  a hard failure unless verification is explicitly disabled (`verify: false`
+  or `AUTOPILOT_REQUIRE_VERIFY=0`).
 - `verify`, `commit_required` — policy switches. A missing required commit is
   distinct from a verification failure.
-- `harness` — `opencode` (default), `stub` (deterministic smoke/test adapter),
-  or an installed extension adapter name.
+- `harness` — `opencode` (default real harness), `stub` (deterministic
+  smoke/test adapter), or a harness extension adapter name. There is no
+  `prime-agent` adapter.
 - `stop_after` — boundary task id; after that task reaches a terminal state the
   batch ends cleanly before any endless phase.
 - `stall_seconds` — activity-window length (not a total runtime limit; `0`
@@ -137,57 +154,87 @@ Key fields:
   `max_consecutive_failures`, `sleep_seconds`, `themes`,
   `snapshot_before_start`, `check_progress`, `max_rounds`.
 
+Git safety: commits are created on the task branch and stage only paths
+changed/created by the task; pre-existing dirty/untracked files are left
+alone, and the state directory is excluded even when it lives inside the
+repository. Pushes require `AUTOPILOT_ALLOW_PUSH=1`, never force-push, and a
+failed push makes the run exit `1`.
+
 ## 4. First verified task
 
-Safe smoke path using the deterministic stub fixture (no network, no key):
+Safe smoke path using the deterministic stub fixture (no network, no key, no
+OpenCode binary):
 
 ```bash
-autopilot run --dry-run --tasks src/tests/fixtures/sample-tasks.yaml \
+.venv/bin/autopilot run --dry-run --tasks src/tests/fixtures/sample-tasks.yaml \
   --state-dir "$AUTOPILOT_HOME"
-autopilot run --tasks src/tests/fixtures/sample-tasks.yaml \
+.venv/bin/autopilot run --tasks src/tests/fixtures/sample-tasks.yaml \
   --state-dir "$AUTOPILOT_HOME"
 ```
 
 The sample fixture has three tasks: two pass verification and the third fails
 intentionally, so a real run exits `1` (partial failure) and leaves a clear
-blocked/error state in `$AUTOPILOT_HOME/state.json` and
+failed task in `$AUTOPILOT_HOME/state.json` and
 `$AUTOPILOT_HOME/ledger.jsonl`.
 
-Then run your own list:
+Then run your own list (headless is the runner):
 
 ```bash
-autopilot run --tasks tasks.yaml --state-dir "$AUTOPILOT_HOME"
+.venv/bin/autopilot run --tasks tasks.yaml --state-dir "$AUTOPILOT_HOME"
 ```
 
-Exit codes: `0` completed, `1` partial failure/blocked, `2` configuration
-error, `3` cost stop, `4` STOP, `5` other error (including stalled).
+The TUI is a read-only projection of the same state/ledger:
+
+```bash
+.venv/bin/autopilot tui --state-dir "$AUTOPILOT_HOME"
+```
+
+Exit codes: `0` completed, `1` partial failure (failed/blocked task, verify
+failure, push failure, or `--max-tasks` truncation with work remaining), `2`
+configuration error (including missing tasks file, missing `{env:NAME}`
+placeholder, or missing harness binary), `3` cost stop, `4` STOP, `5` other
+error (including `stall_policy: end_run`; the default `stop_process_group`
+stall fails/blocks the task and exits `1`).
 
 ## 5. Terminal operator view (TUI)
 
 ```bash
-autopilot tui --state-dir "$AUTOPILOT_HOME"
+.venv/bin/autopilot tui --state-dir "$AUTOPILOT_HOME"
 ```
 
 Views: `1` Batch/Queue, `2` Live Ledger, `3` Run & Cost, `4` Provider Status,
 `5` Status. `Tab`/`Shift-Tab` cycles; `j`/`k`/arrows move; `Enter` opens detail;
-`Esc` backs out; `?` toggles help; `q` quits. Controls: `s` graceful STOP, `b`
-emergency cost brake, `r` requeue a stalled task. Every control goes through the
-same policy engine as the CLI. No web server or GUI is required.
+`Esc` backs out; `?` toggles help; `q` quits. Controls: `s` cooperative STOP,
+`b` emergency cost brake, `r` requeue a stalled task. Every control goes
+through the same policy engine as the CLI. STOP is cooperative: the active
+task runs to completion and can commit; queued tasks are marked stopped. No
+web server or GUI is required.
 
 For non-interactive environments:
 
 ```bash
-autopilot tui --state-dir "$AUTOPILOT_HOME" --export-snapshot
-autopilot tui --state-dir "$AUTOPILOT_HOME" --view cost --export-snapshot
+.venv/bin/autopilot tui --state-dir "$AUTOPILOT_HOME" --export-snapshot
+.venv/bin/autopilot tui --state-dir "$AUTOPILOT_HOME" --view cost --export-snapshot
+```
+
+Recovery and inspection commands:
+
+```bash
+.venv/bin/autopilot --version
+.venv/bin/autopilot retry --state-dir "$AUTOPILOT_HOME"          # requeue blocked/failed
+.venv/bin/autopilot stop --state-dir "$AUTOPILOT_HOME" --reason "pause"
+.venv/bin/autopilot health --state-dir "$AUTOPILOT_HOME" --json
 ```
 
 ## 6. Verify the installation
 
 ```bash
 bin/autopilot-check
-PYTHONPATH=src python3 -m unittest discover -s src/tests
+PYTHONPATH=src .venv/bin/python -m unittest discover -s src/tests
 ```
 
 `bin/autopilot-check` prints `GATE: ALL GREEN` when the lockfile, supervision
 config, unit suite, CLI smoke, state assertions, watchdog, health endpoint,
-console entry point, TUI snapshot, and install dry-run all pass. Users and CI run the same gate.
+console entry point, TUI snapshot, and install dry-run all pass. Users and CI
+run the same gate. A system Python without Textual skips the optional Textual
+tests (21 skips); use `.venv/bin/python` for the full zero-skip suite.

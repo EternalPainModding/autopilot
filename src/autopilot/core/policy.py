@@ -82,7 +82,9 @@ class Policy:
     require_verification: bool = True
     allow_push: bool = False
     allow_protected_push: bool = False
+    allow_protected_branch: bool = False
     allow_force_push: bool = False  # always refused in shipped behavior
+    require_cost_estimate: bool = False
     protected_branches: frozenset[str] = field(default_factory=lambda: PROTECTED_BRANCHES)
     stall_policy: str = "stop_process_group"
     stall_windows: int = 1
@@ -110,6 +112,12 @@ class Policy:
             allow_push=_env_bool(source.get("AUTOPILOT_ALLOW_PUSH"), False),
             allow_protected_push=_env_bool(
                 source.get("AUTOPILOT_ALLOW_PROTECTED_PUSH"), False
+            ),
+            allow_protected_branch=_env_bool(
+                source.get("AUTOPILOT_ALLOW_PROTECTED_BRANCH"), False
+            ),
+            require_cost_estimate=_env_bool(
+                source.get("AUTOPILOT_COST_CAP_REQUIRE_ESTIMATE"), False
             ),
             stall_policy=stall_policy,
             stall_windows=_parse_positive_int(
@@ -142,10 +150,18 @@ class Policy:
         if not math.isfinite(cap_value) or cap_value < 0:
             raise PolicyError("invalid cost cap")
         if estimate_usd is None:
-            raise CostCapExceeded(
-                "cost estimate unknown while a hard task cap is configured",
-                task_id=task_id,
-            )
+            # Unknown pre-claim estimates are non-fatal by default: a real
+            # harness often cannot estimate cost before running, and blocking
+            # every task would make the cap unusable. Operators who want the
+            # conservative fail-closed behavior can opt in explicitly with
+            # AUTOPILOT_COST_CAP_REQUIRE_ESTIMATE=1.
+            if self.require_cost_estimate:
+                raise CostCapExceeded(
+                    "cost estimate unknown while a hard task cap is configured "
+                    "(AUTOPILOT_COST_CAP_REQUIRE_ESTIMATE=1)",
+                    task_id=task_id,
+                )
+            return
         if isinstance(estimate_usd, bool) or isinstance(spent_usd, bool):
             raise PolicyError("cost amounts must be numbers")
         try:
@@ -206,6 +222,20 @@ class Policy:
         if normalized in self.protected_branches and not self.allow_protected_push:
             return "protected_branch"
         return None
+
+    def branch_denial_reason(self, branch: str | None) -> str | None:
+        """Work branches must be explicit and never protected by default."""
+        normalized = self._normalize_branch(branch)
+        if normalized is None:
+            return "missing_branch"
+        if normalized.startswith("-"):
+            return "invalid_branch"
+        if normalized in self.protected_branches and not self.allow_protected_branch:
+            return "protected_branch"
+        return None
+
+    def branch_allowed(self, branch: str | None) -> bool:
+        return self.branch_denial_reason(branch) is None
 
     def restart_stalled_allowed(
         self,

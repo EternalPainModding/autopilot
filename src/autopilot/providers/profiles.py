@@ -8,7 +8,7 @@ Boundary: stdlib plus ``autopilot.core.errors`` only; never queue/harness/TUI.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -44,9 +44,10 @@ class ModelProfile:
     scoped: bool = False
     notes: str = ""
     fallback: tuple[str, ...] = ()
+    public_fields: dict[str, Any] = field(default_factory=dict)
 
     def to_public_dict(self) -> dict[str, Any]:
-        return {
+        data = {
             "name": self.name,
             "model": self.model,
             "source": self.source,
@@ -59,6 +60,8 @@ class ModelProfile:
             "notes": self.notes,
             "fallback": list(self.fallback),
         }
+        data.update(self.public_fields)
+        return data
 
 
 @dataclass(frozen=True)
@@ -174,6 +177,15 @@ def parse_profiles(
         raise ConfigError("model profiles must be a JSON object")
     resolved = resolve_env_placeholders(data, env, context="model profiles")
     raw_profiles = resolved.get("profiles", resolved)
+    raw_entries: dict[str, Any] = {}
+    if isinstance(data, Mapping):
+        raw_source = data.get("profiles", data)
+        if isinstance(raw_source, Mapping):
+            raw_entries = {str(k): v for k, v in raw_source.items()}
+        elif isinstance(raw_source, list):
+            for item in raw_source:
+                if isinstance(item, Mapping) and item.get("name"):
+                    raw_entries[str(item["name"])] = item
     profiles: dict[str, ModelProfile] = {}
     if isinstance(raw_profiles, Mapping):
         entries = [(str(name), spec) for name, spec in raw_profiles.items()]
@@ -188,7 +200,37 @@ def parse_profiles(
     for name, spec in entries:
         if name in profiles:
             raise ConfigError(f"duplicate profile: {name}")
-        profiles[name] = _parse_profile(name, spec)
+        profile = _parse_profile(name, spec)
+        raw_spec = raw_entries.get(name)
+        if isinstance(raw_spec, Mapping):
+            public: dict[str, Any] = {}
+            for key in ("model", "source", "provider", "notes"):
+                raw_value = raw_spec.get(key)
+                if isinstance(raw_value, str) and "{env:" in raw_value:
+                    public[key] = raw_value
+            raw_params = raw_spec.get("params")
+            if isinstance(raw_params, Mapping):
+                merged = dict(profile.params)
+                changed = False
+                for key, raw_value in raw_params.items():
+                    if isinstance(raw_value, str) and "{env:" in raw_value:
+                        merged[str(key)] = raw_value
+                        changed = True
+                if changed:
+                    public["params"] = merged
+            raw_template = raw_spec.get("chat_template_kwargs")
+            if isinstance(raw_template, Mapping):
+                merged_template = dict(profile.chat_template_kwargs or {})
+                changed = False
+                for key, raw_value in raw_template.items():
+                    if isinstance(raw_value, str) and "{env:" in raw_value:
+                        merged_template[str(key)] = raw_value
+                        changed = True
+                if changed:
+                    public["chat_template_kwargs"] = merged_template
+            if public:
+                profile = replace(profile, public_fields=public)
+        profiles[name] = profile
     return profiles
 
 

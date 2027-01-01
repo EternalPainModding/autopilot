@@ -504,7 +504,10 @@ def status_explanation(projection: Projection) -> str:
         )
     if status == "stopped":
         detail = f" ({reason})" if reason else ""
-        return f"manual STOP requested{detail} — no further tasks claimed"
+        return (
+            f"manual STOP requested{detail} — no further tasks claimed; "
+            "cooperative: the active task runs to completion and can commit"
+        )
     if status == "cost_stopped":
         detail = f" ({reason})" if reason else ""
         return f"cost brake/cap engaged{detail} — spending guard, not a crash"
