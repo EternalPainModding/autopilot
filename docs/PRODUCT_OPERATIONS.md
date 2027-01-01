@@ -243,7 +243,10 @@ from `src/requirements.lock` with `--require-hashes`.
    `stale_lease_recovered`, and spawn a fresh leader. Ledger shows the events and
    a `crash` alert is delivered.
 2. **Corrupt/partial state** — state is quarantined as `state.json.corrupt*` and
-   treated as empty. Rebuild deterministically from the ledger:
+   treated as empty. `watchdog --fix` rebuilds the task queue deterministically
+   from the ledger when that history exists (preserving the quarantined copy),
+   so the next run resumes instead of redoing completed work. Without ledger
+   task history, rebuild from the ledger explicitly:
    `autopilot run --rebuild-state --tasks tasks.yaml --state-dir "$AUTOPILOT_HOME"`.
 3. **Failed verification gate** — inspect `verify_failed` / task `last_error`
    in the ledger and state; fix the task/repo, then rerun. Retries are bounded by

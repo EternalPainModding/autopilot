@@ -18,6 +18,7 @@ if not sys.path or sys.path[0] != _SRC:
     sys.path.insert(0, _SRC)
 
 from autopilot.core.errors import ConfigError
+from autopilot.core.ledger import Ledger
 from autopilot.core.models import Task
 from autopilot.harness.adapter import HarnessStatus
 from autopilot.harness.opencode import OpenCodeHarness
@@ -267,6 +268,44 @@ class SupervisionTests(unittest.TestCase):
             fixed = hooks.fix()
             self.assertEqual(fixed.action, "quarantined_state")
             self.assertTrue(json.loads(state_path.read_text(encoding="utf-8")))
+
+    def test_watchdog_fix_rebuilds_state_from_ledger_after_corruption(self):
+        # Regression: a corrupt state.json used to be replaced by
+        # {"tasks": []}, even when ledger.jsonl still held the completed
+        # transitions. The rebuild must restore the queue so the next run
+        # resumes instead of redoing completed work.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            hooks = WatchdogHooks(tmp_path)
+            ledger = Ledger(tmp_path / "ledger.jsonl")
+            ledger.append("start", task_id="a", attempt=1, model="stub/model")
+            ledger.append("completed", task_id="a", model="stub/model")
+            ledger.append(
+                "task_transition",
+                task_id="b",
+                old_state="ready",
+                new="ready",
+                reason=None,
+            )
+
+            state_path = tmp_path / "state.json"
+            state_path.write_text("{broken", encoding="utf-8")
+
+            fixed = hooks.fix()
+
+            self.assertEqual(fixed.action, "quarantined_state")
+            self.assertTrue(fixed.healthy)
+            self.assertIn("rebuilt", fixed.detail)
+            rebuilt = json.loads(state_path.read_text(encoding="utf-8"))
+            by_id = {entry["id"]: entry for entry in rebuilt["tasks"]}
+            self.assertEqual(set(by_id), {"a", "b"})
+            self.assertEqual(by_id["a"]["state"], "done")
+            self.assertEqual(by_id["a"]["attempts"], 1)
+            self.assertEqual(by_id["b"]["state"], "ready")
+            # The corrupt bytes are preserved for manual inspection.
+            self.assertTrue((tmp_path / "state.json.corrupt").exists())
+            # A later check sees a healthy state and no quarantine issue.
+            self.assertEqual(hooks.check().issues, ())
 
     def test_watchdog_respects_stop(self):
         with tempfile.TemporaryDirectory() as tmp:

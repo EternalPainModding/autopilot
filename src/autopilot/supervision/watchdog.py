@@ -525,6 +525,31 @@ class WatchdogHooks:
                 healthy=True,
             )
         if "state_quarantined" in check.issues:
+            # Rebuild the task queue from the ledger before writing any
+            # state. The ledger outlives a corrupt/partial state.json and
+            # holds task transitions/completions; replacing it with an empty
+            # task list would make the next run redo completed work.
+            rebuilt = self.store.rebuild_from_ledger(save=False)
+            tasks = rebuilt.get("tasks")
+            if isinstance(tasks, list) and tasks:
+                rebuilt["recovered"] = True
+                rebuilt["recovered_from_ledger"] = True
+                self.store.save(rebuilt)
+                self._log(
+                    "quarantined corrupt state and rebuilt "
+                    f"{len(tasks)} task(s) from ledger"
+                )
+                return WatchdogReport(
+                    action="quarantined_state",
+                    health=HealthStatus.IDLE.value,
+                    stopped=False,
+                    issues=check.issues,
+                    detail=(
+                        "corrupt state quarantined; rebuilt "
+                        f"{len(tasks)} task(s) from ledger"
+                    ),
+                    healthy=True,
+                )
             state = self.store.load()
             self.store.save({"recovered": True, "tasks": state.get("tasks", [])})
             self._log("quarantined corrupt state and wrote clean state")

@@ -26,12 +26,18 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
   HEAD version. It is now skipped (and dropped from the index when introduced
   during the task), so the commit still includes the task's real edits
   instead of failing with a pathspec error and discarding them.
+- **Watchdog rebuilds quarantined state from the ledger:** when `state.json`
+  is corrupt but `ledger.jsonl` has task history, `watchdog --fix` now rebuilds
+  the task queue and saves it (marked as recovered) instead of writing an
+  empty task list that made the next run redo completed work. The quarantined
+  `.corrupt` copy is preserved.
 
 ### Tests
 
 - Regression coverage for the endless cost-cap `stop_reason` invariant, TUI
-  endless-phase rendering, single-file fingerprint exclusion, and the
-  index-only phantom commit case.
+  endless-phase rendering, single-file fingerprint exclusion, the index-only
+  phantom commit case, and watchdog rebuilding a quarantined state from the
+  ledger.
 
 ## [0.2.1] — 2027-01-01
 
