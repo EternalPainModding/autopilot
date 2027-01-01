@@ -1,0 +1,635 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Typed registry models and stdlib-only mapping normalization.
+
+Plan section: 4 (task registry format, defaults, stop_after boundary, endless
+phase settings) and section 5 (core stays stdlib-only; YAML parsing lives in
+the CLI layer and feeds these core models).
+Boundary: stdlib and sibling core modules only; never parses YAML, imports
+provider/harness/TUI modules, or touches legacy code.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from typing import Any, Mapping
+
+from .errors import ConfigError
+from .models import Task
+
+TASK_FIELDS = frozenset(
+    {
+        "id",
+        "title",
+        "repo",
+        "branch",
+        "prompt",
+        "model",
+        "fallback_model",
+        "deps",
+        "verify_commands",
+        "retries",
+        "verify",
+        "commit_required",
+        "harness",
+        "stop_after",
+        "stall_seconds",
+        "stall_policy",
+        "stall_windows",
+        "lease_seconds",
+    }
+)
+
+_STALL_POLICY_NAMES = frozenset(
+    {
+        "wait",
+        "continue",
+        "checkpoint",
+        "checkpoint_request",
+        "request_checkpoint",
+        "stop_process_group",
+        "stop_group",
+        "stop_process",
+        "stop",
+        "kill",
+        "end_run",
+        "end",
+        "abort",
+    }
+)
+
+
+def _validate_stall_policy(value: Any, field_name: str) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if text.lower() not in _STALL_POLICY_NAMES:
+        raise ConfigError(f"{field_name}: unknown stall policy: {value!r}")
+    return text
+
+
+DEFAULT_FIELDS = frozenset(
+    {
+        "repo",
+        "branch",
+        "model",
+        "fallback_model",
+        "prompt",
+        "deps",
+        "verify_commands",
+        "retries",
+        "verify",
+        "commit_required",
+        "harness",
+        "stall_seconds",
+        "stall_policy",
+        "stall_windows",
+        "lease_seconds",
+        "lease_ttl_seconds",
+    }
+)
+
+
+@dataclass(frozen=True)
+class RegistryDefaults:
+    """Shared defaults applied to every task entry."""
+
+    retries: int = 0
+    verify: bool | str = True
+    commit_required: bool = True
+    stall_seconds: float = 3600.0
+    stall_policy: str | None = None
+    stall_windows: int | None = None
+    lease_seconds: float = 3600.0
+    repo: str | None = None
+    branch: str | None = None
+    model: str | None = None
+    fallback_model: str | None = None
+    harness: str | None = None
+    verify_commands: tuple[str, ...] = ()
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "retries": self.retries,
+            "verify": self.verify,
+            "commit_required": self.commit_required,
+            "stall_seconds": self.stall_seconds,
+            "stall_policy": self.stall_policy,
+            "stall_windows": self.stall_windows,
+            "lease_seconds": self.lease_seconds,
+            "repo": self.repo,
+            "branch": self.branch,
+            "model": self.model,
+            "fallback_model": self.fallback_model,
+            "harness": self.harness,
+            "verify_commands": list(self.verify_commands),
+        }
+
+
+@dataclass(frozen=True)
+class EndlessConfig:
+    """Settings for the supervised endless phase (plan section 4)."""
+
+    enabled: bool = False
+    model: str | None = None
+    repos: tuple[dict[str, Any], ...] = ()
+    max_consecutive_failures: int = 5
+    sleep_seconds: float = 5.0
+    themes: tuple[Any, ...] = ()
+    snapshot_before_start: bool = True
+    check_progress: bool = False
+    max_rounds: int = 0
+    harness: str | None = None
+    verify_commands: tuple[str, ...] = ()
+    commit_required: bool | None = None
+    verify: bool | str | None = None
+    retries: int | None = None
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "enabled": self.enabled,
+            "model": self.model,
+            "repos": [dict(repo) for repo in self.repos],
+            "max_consecutive_failures": self.max_consecutive_failures,
+            "sleep_seconds": self.sleep_seconds,
+            "themes": [
+                dict(theme) if isinstance(theme, Mapping) else theme
+                for theme in self.themes
+            ],
+            "snapshot_before_start": self.snapshot_before_start,
+            "check_progress": self.check_progress,
+            "max_rounds": self.max_rounds,
+            "harness": self.harness,
+            "verify_commands": list(self.verify_commands),
+            "commit_required": self.commit_required,
+            "verify": self.verify,
+            "retries": self.retries,
+        }
+        data.update(self.extra)
+        return data
+
+
+@dataclass(frozen=True)
+class TaskRegistry:
+    """Validated ``tasks.yaml`` v2 model produced by the CLI loader."""
+
+    tasks: tuple[Task, ...]
+    defaults: RegistryDefaults = field(default_factory=RegistryDefaults)
+    stop_after: str | None = None
+    endless: EndlessConfig = field(default_factory=EndlessConfig)
+    version: int = 2
+
+    def task_ids(self) -> list[str]:
+        return [task.id for task in self.tasks]
+
+    def get(self, task_id: str) -> Task:
+        for task in self.tasks:
+            if task.id == task_id:
+                return task
+        raise ConfigError(f"unknown task: {task_id}")
+
+
+def _as_string_list(value: Any, field_name: str, task_id: str) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        return (value,) if value.strip() else ()
+    if isinstance(value, (list, tuple)):
+        result: list[str] = []
+        for item in value:
+            if item is None:
+                continue
+            if isinstance(item, (dict, list, tuple)):
+                raise ConfigError(
+                    f"task {task_id}: {field_name} entries must be strings"
+                )
+            text = str(item).strip()
+            if text:
+                result.append(text)
+        return tuple(result)
+    raise ConfigError(f"task {task_id}: {field_name} must be a string or list")
+
+
+def _as_float(
+    value: Any, field_name: str, *, task_id: str, minimum: float = 0.0
+) -> float:
+    if isinstance(value, bool):
+        raise ConfigError(f"task {task_id}: {field_name} must be a number")
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ConfigError(
+            f"task {task_id}: {field_name} must be a number"
+        ) from exc
+    if not math.isfinite(number):
+        raise ConfigError(f"task {task_id}: {field_name} must be finite")
+    if number < minimum:
+        raise ConfigError(f"task {task_id}: {field_name} must be >= {minimum}")
+    return number
+
+
+def _as_bool(value: Any, field_name: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in {"true", "yes", "1", "on"}:
+        return True
+    if text in {"false", "no", "0", "off", ""}:
+        return False
+    raise ConfigError(f"{field_name} must be a boolean")
+
+
+def _as_optional_int(
+    value: Any, field_name: str, *, minimum: int = 0
+) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ConfigError(f"{field_name} must be an integer")
+    if isinstance(value, float) and not value.is_integer():
+        raise ConfigError(f"{field_name} must be an integer")
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ConfigError(f"{field_name} must be an integer") from exc
+    if number < minimum:
+        raise ConfigError(f"{field_name} must be >= {minimum}")
+    return number
+
+
+def _coerce_verify(value: Any) -> bool | str:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return True
+    text = str(value).strip()
+    lowered = text.lower()
+    if lowered in {"true", "yes", "1", "on"}:
+        return True
+    if lowered in {"false", "no", "0", "off"}:
+        return False
+    return text
+
+
+def _parse_defaults(raw: Any) -> RegistryDefaults:
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, Mapping):
+        raise ConfigError("registry 'defaults' must be a mapping")
+    unknown = set(raw) - DEFAULT_FIELDS
+    extra = {str(k): v for k, v in raw.items() if k not in DEFAULT_FIELDS}
+    retries_raw = raw.get("retries", 0)
+    if isinstance(retries_raw, bool) or (
+        isinstance(retries_raw, float) and not retries_raw.is_integer()
+    ):
+        raise ConfigError("defaults: retries must be an integer >= 0")
+    try:
+        retries = int(retries_raw or 0)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ConfigError("defaults: retries must be an integer >= 0") from exc
+    if retries < 0:
+        raise ConfigError("defaults: retries must be >= 0")
+    verify_commands = _as_string_list(
+        raw.get("verify_commands"), "verify_commands", "defaults"
+    )
+    lease_raw = raw.get("lease_seconds", raw.get("lease_ttl_seconds", 3600.0))
+    stall_raw = raw.get("stall_seconds", 3600.0)
+    stall_policy = _validate_stall_policy(
+        raw.get("stall_policy"), "defaults: stall_policy"
+    )
+    stall_windows = _as_optional_int(
+        raw.get("stall_windows"), "defaults: stall_windows", minimum=1
+    )
+    return RegistryDefaults(
+        retries=retries,
+        verify=_coerce_verify(raw.get("verify", True)),
+        commit_required=_as_bool(
+            raw.get("commit_required", True), "defaults: commit_required"
+        ),
+        stall_seconds=_as_float(
+            stall_raw, "stall_seconds", task_id="defaults", minimum=0.0
+        ),
+        stall_policy=stall_policy,
+        stall_windows=stall_windows,
+        lease_seconds=_as_float(
+            lease_raw, "lease_seconds", task_id="defaults", minimum=0.0
+        ),
+        repo=raw.get("repo"),
+        branch=raw.get("branch"),
+        model=raw.get("model"),
+        fallback_model=raw.get("fallback_model"),
+        harness=raw.get("harness"),
+        verify_commands=verify_commands,
+        extra=extra,
+    )
+
+
+def _parse_task(
+    entry: Any, defaults: RegistryDefaults
+) -> Task:
+    if not isinstance(entry, Mapping):
+        raise ConfigError("each task entry must be a mapping")
+    task_id = str(entry.get("id") or "").strip()
+    if not task_id:
+        raise ConfigError("task entry must have a non-empty 'id'")
+    merged: dict[str, Any] = {
+        "repo": defaults.repo,
+        "branch": defaults.branch,
+        "model": defaults.model,
+        "fallback_model": defaults.fallback_model,
+        "prompt": "",
+        "deps": (),
+        "verify_commands": defaults.verify_commands,
+        "retries": defaults.retries,
+        "verify": defaults.verify,
+        "commit_required": defaults.commit_required,
+        "harness": defaults.harness,
+        "stall_seconds": defaults.stall_seconds,
+        "stall_policy": defaults.stall_policy,
+        "stall_windows": defaults.stall_windows,
+        "lease_seconds": defaults.lease_seconds,
+    }
+    merged.update({str(k): v for k, v in entry.items() if k != "state"})
+    extra = {
+        str(k): v for k, v in entry.items() if k not in TASK_FIELDS and k != "state"
+    }
+    if "stall_action" in extra:
+        _validate_stall_policy(
+            extra.get("stall_action"), f"task {task_id}: stall_action"
+        )
+    if "lease_ttl_seconds" in extra and "lease_seconds" not in entry:
+        merged["lease_seconds"] = extra.pop("lease_ttl_seconds")
+    retries_raw = merged.get("retries", 0)
+    if isinstance(retries_raw, bool) or (
+        isinstance(retries_raw, float) and not retries_raw.is_integer()
+    ):
+        raise ConfigError(f"task {task_id}: retries must be an integer >= 0")
+    try:
+        retries = int(retries_raw or 0)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ConfigError(
+            f"task {task_id}: retries must be an integer >= 0"
+        ) from exc
+    if retries < 0:
+        raise ConfigError(f"task {task_id}: retries must be >= 0")
+    deps_raw = merged.get("deps") or ()
+    if not isinstance(deps_raw, (list, tuple)):
+        raise ConfigError(f"task {task_id}: deps must be a list")
+    deps_items: list[str] = []
+    for dep in deps_raw:
+        if dep is None:
+            continue
+        if isinstance(dep, (dict, list, tuple)):
+            raise ConfigError(f"task {task_id}: deps entries must be strings")
+        text = str(dep).strip()
+        if text:
+            deps_items.append(text)
+    deps = tuple(deps_items)
+    verify_commands = _as_string_list(
+        merged.get("verify_commands"), "verify_commands", task_id
+    )
+    fallback = merged.get("fallback_model")
+    if fallback is not None:
+        fallback = str(fallback).strip() or None
+    repo_value = merged.get("repo")
+    branch_value = merged.get("branch")
+    return Task(
+        id=task_id,
+        title=str(merged.get("title") or ""),
+        repo=str(repo_value) if repo_value is not None else None,
+        branch=str(branch_value) if branch_value is not None else None,
+        prompt=str(merged.get("prompt") or ""),
+        model=(str(merged.get("model")).strip() if merged.get("model") else None),
+        fallback_model=fallback,
+        deps=deps,
+        verify_commands=verify_commands,
+        retries=retries,
+        verify=_coerce_verify(merged.get("verify")),
+        commit_required=_as_bool(
+            merged.get("commit_required", True),
+            f"task {task_id}: commit_required",
+        ),
+        harness=(
+            str(merged.get("harness")).strip() if merged.get("harness") else None
+        ),
+        stop_after=(
+            str(merged.get("stop_after")).strip()
+            if entry.get("stop_after")
+            else None
+        ),
+        stall_seconds=_as_float(
+            merged.get("stall_seconds", 3600.0),
+            "stall_seconds",
+            task_id=task_id,
+            minimum=0.0,
+        ),
+        stall_policy=_validate_stall_policy(
+            merged.get("stall_policy"), f"task {task_id}: stall_policy"
+        ),
+        stall_windows=_as_optional_int(
+            merged.get("stall_windows"),
+            f"task {task_id}: stall_windows",
+            minimum=1,
+        ),
+        lease_seconds=_as_float(
+            merged.get("lease_seconds", 3600.0),
+            "lease_seconds",
+            task_id=task_id,
+            minimum=0.0,
+        ),
+        extra=extra,
+    )
+
+
+def _parse_endless(raw: Any) -> EndlessConfig:
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, Mapping):
+        raise ConfigError("registry 'endless' must be a mapping")
+    enabled = _as_bool(raw.get("enabled", False), "endless: enabled")
+    model = str(raw.get("model") or "").strip() or None
+    repos_raw = raw.get("repos") or []
+    if isinstance(repos_raw, str):
+        repos_raw = [repos_raw]
+    if not isinstance(repos_raw, (list, tuple)):
+        raise ConfigError("endless: 'repos' must be a list")
+    repos: list[dict[str, Any]] = []
+    for item in repos_raw:
+        if isinstance(item, str):
+            repos.append({"repo": item})
+        elif isinstance(item, Mapping):
+            repo_entry = {str(k): v for k, v in item.items()}
+            if "stall_policy" in repo_entry:
+                repo_entry["stall_policy"] = _validate_stall_policy(
+                    repo_entry.get("stall_policy"), "endless: repo stall_policy"
+                )
+            repos.append(repo_entry)
+        else:
+            raise ConfigError("endless: each repo entry must be a mapping or string")
+    themes_raw = raw.get("themes") or []
+    if isinstance(themes_raw, str):
+        themes_raw = [themes_raw]
+    if not isinstance(themes_raw, (list, tuple)):
+        raise ConfigError("endless: 'themes' must be a list")
+    themes: list[Any] = []
+    for item in themes_raw:
+        if isinstance(item, str):
+            themes.append(item.strip())
+        elif isinstance(item, Mapping):
+            themes.append({str(k): v for k, v in item.items()})
+        else:
+            raise ConfigError("endless: each theme must be a string or mapping")
+    max_fail = _as_optional_int(
+        raw.get("max_consecutive_failures", 5),
+        "endless: max_consecutive_failures",
+        minimum=1,
+    )
+    if max_fail is None:
+        raise ConfigError(
+            "endless: max_consecutive_failures must be an integer >= 1"
+        )
+    sleep_raw = raw.get("sleep_seconds", 5)
+    if isinstance(sleep_raw, bool):
+        raise ConfigError("endless: sleep_seconds must be a number")
+    try:
+        sleep_seconds = float(sleep_raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ConfigError("endless: sleep_seconds must be a number") from exc
+    if not math.isfinite(sleep_seconds) or sleep_seconds < 0:
+        raise ConfigError("endless: sleep_seconds must be finite and >= 0")
+    max_rounds = _as_optional_int(
+        raw.get("max_rounds", 0), "endless: max_rounds", minimum=0
+    )
+    harness = raw.get("harness")
+    if harness is not None:
+        harness = str(harness).strip() or None
+    verify_commands = _as_string_list(
+        raw.get("verify_commands"), "verify_commands", "endless"
+    )
+    commit_required = (
+        _as_bool(raw["commit_required"], "endless: commit_required")
+        if "commit_required" in raw
+        else None
+    )
+    verify = (
+        _coerce_verify(raw["verify"]) if "verify" in raw else None
+    )
+    retries = _as_optional_int(raw.get("retries"), "endless: retries", minimum=0)
+    known = {
+        "enabled",
+        "model",
+        "repos",
+        "max_consecutive_failures",
+        "sleep_seconds",
+        "themes",
+        "snapshot_before_start",
+        "check_progress",
+        "max_rounds",
+        "harness",
+        "verify_commands",
+        "commit_required",
+        "verify",
+        "retries",
+    }
+    extra = {str(k): v for k, v in raw.items() if k not in known}
+    for key in ("stall_policy", "stall_action"):
+        if key in extra:
+            _validate_stall_policy(extra.get(key), f"endless: {key}")
+    if enabled and not model:
+        raise ConfigError("endless: 'model' is required when enabled")
+    return EndlessConfig(
+        enabled=enabled,
+        model=model,
+        repos=tuple(repos),
+        max_consecutive_failures=max_fail,
+        sleep_seconds=sleep_seconds,
+        themes=tuple(themes),
+        snapshot_before_start=_as_bool(
+            raw.get("snapshot_before_start", True),
+            "endless: snapshot_before_start",
+        ),
+        check_progress=_as_bool(
+            raw.get("check_progress", False), "endless: check_progress"
+        ),
+        max_rounds=max_rounds or 0,
+        harness=harness,
+        verify_commands=verify_commands,
+        commit_required=commit_required,
+        verify=verify,
+        retries=retries,
+        extra=extra,
+    )
+
+
+def parse_registry_mapping(data: Mapping[str, Any]) -> TaskRegistry:
+    """Validate a parsed tasks.yaml v2 mapping and build core models."""
+    if not isinstance(data, Mapping):
+        raise ConfigError("task registry must be a mapping")
+    version = data.get("version", 2)
+    if isinstance(version, bool) or (
+        isinstance(version, float) and not version.is_integer()
+    ):
+        raise ConfigError("registry 'version' must be an integer")
+    try:
+        version_int = int(version)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ConfigError("registry 'version' must be an integer") from exc
+    if version_int != 2:
+        raise ConfigError(f"unsupported task registry version: {version_int}")
+    defaults = _parse_defaults(data.get("defaults"))
+    raw_tasks = data.get("tasks")
+    if raw_tasks is None:
+        raw_tasks = []
+    if not isinstance(raw_tasks, list):
+        raise ConfigError("registry 'tasks' must be a list")
+    tasks: list[Task] = []
+    seen: set[str] = set()
+    for entry in raw_tasks:
+        task = _parse_task(entry, defaults)
+        if task.id in seen:
+            raise ConfigError(f"duplicate task id: {task.id}")
+        seen.add(task.id)
+        tasks.append(task)
+    for task in tasks:
+        for dep in task.deps:
+            if dep == task.id:
+                raise ConfigError(f"task {task.id} cannot depend on itself")
+    graph = {task.id: task.deps for task in tasks}
+    remaining = set(graph)
+    changed = True
+    while changed:
+        changed = False
+        for task_id in list(remaining):
+            if all(dep not in remaining for dep in graph[task_id]):
+                remaining.remove(task_id)
+                changed = True
+    if remaining:
+        raise ConfigError(
+            "cyclic task dependencies: " + ", ".join(sorted(remaining))
+        )
+    stop_after = data.get("stop_after")
+    if stop_after is not None:
+        stop_after = str(stop_after).strip() or None
+    if stop_after is None:
+        for task in tasks:
+            if task.stop_after:
+                stop_after = task.stop_after
+                break
+    if stop_after is not None and stop_after not in seen:
+        raise ConfigError(f"stop_after references unknown task id: {stop_after}")
+    endless = _parse_endless(data.get("endless"))
+    return TaskRegistry(
+        tasks=tuple(tasks),
+        defaults=defaults,
+        stop_after=stop_after,
+        endless=endless,
+        version=version_int,
+    )

@@ -1,0 +1,27 @@
+{
+  "spdx": "SPDX-License-Identifier: Apache-2.0",
+  "version": 1,
+  "watchdog": {
+    "interval_seconds": 300,
+    "startup_wait_seconds": 0.5,
+    "max_consecutive_failures": 3,
+    "log_file": "logs/watchdog.log"
+  },
+  "health": {
+    "host": "127.0.0.1",
+    "port": 18765
+  },
+  "alerts": {
+    "dedupe_window_seconds": 300,
+    "max_per_minute": 120,
+    "stdout": false,
+    "log_file": "alerts.jsonl",
+    "webhook": null,
+    "command": null,
+    "webhook_timeout_seconds": 5.0,
+    "command_timeout_seconds": 10.0
+  },
+  "tui": {
+    "banner": false
+  }
+}

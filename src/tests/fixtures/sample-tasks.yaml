@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: Apache-2.0
+# Sample tasks.yaml v2 for the R2 headless smoke path.
+# Uses the deterministic OpenCode stub harness and placeholder identifiers.
+version: 2
+
+defaults:
+  repo: .
+  branch: experimental
+  model: provider-a/model-a
+  harness: stub
+  retries: 0
+  verify: true
+  commit_required: false
+  stall_seconds: 3600
+  lease_seconds: 3600
+
+stop_after: t3
+
+endless:
+  enabled: false
+  model: provider-a/model-a
+  repos: []
+  max_consecutive_failures: 2
+  sleep_seconds: 0
+
+tasks:
+  - id: t1
+    title: Stub task one
+    prompt: Deterministic stub work one.
+    fallback_model: provider-a/model-b, provider-b/model-c
+    verify_commands:
+      - 'python3 -c "print(\"t1 verify ok\")"'
+  - id: t2
+    title: Stub task two
+    prompt: Deterministic stub work two.
+    deps: [t1]
+    verify_commands:
+      - 'python3 -c "print(\"t2 verify ok\")"'
+  - id: t3
+    title: Verify-failing task
+    prompt: Deterministic stub work three.
+    deps: [t2]
+    verify_commands:
+      - 'python3 -c "import sys; sys.exit(1)"'

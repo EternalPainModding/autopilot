@@ -1,0 +1,647 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Headless supervisor execution tests (stub harness, real transitions).
+
+Plan section: 4 (batch mode, retries, deps, verify gates, commit policy, STOP,
+cost caps, fallback chains) and section 11 (supervisor/queue tests).
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+_SRC = str(Path(__file__).resolve().parents[1])
+if not sys.path or sys.path[0] != _SRC:
+    sys.path.insert(0, _SRC)
+
+from autopilot.core.ledger import Ledger
+from autopilot.core.models import Task, TaskState
+from autopilot.core.policy import Policy
+from autopilot.core.queue import Queue
+from autopilot.core.state import StateStore
+from autopilot.harness.adapter import (
+    HarnessAdapter,
+    HarnessEvent,
+    HarnessResult,
+    HarnessStatus,
+)
+from autopilot.harness.opencode import OpenCodeHarness
+from autopilot.providers.profiles import parse_profiles
+from autopilot.supervisor import RunOutcome, Supervisor
+
+
+class FakeHarness(HarnessAdapter):
+    """Deterministic test adapter whose result comes from a callback."""
+
+    name = "fake"
+
+    def __init__(self, callback, *, estimate_usd: float | None = None):
+        self.callback = callback
+        self.estimate_usd = estimate_usd
+        self._status = HarnessStatus.IDLE
+        self._result = HarnessResult(completed=False)
+        self._events: list[HarnessEvent] = []
+        self._cost: float | None = None
+
+    def estimate_cost(self, task, model=None):
+        return self.estimate_usd
+
+    def start(self, task, workspace):
+        self._status = HarnessStatus.RUNNING
+        self._events.append(HarnessEvent(kind="started", message="fake started"))
+        outcome = self.callback(task, workspace)
+        if isinstance(outcome, HarnessResult):
+            self._result = outcome
+        else:
+            self._result = HarnessResult(
+                completed=True,
+                exit_code=0,
+                summary="fake completed",
+                cost_usd=outcome.get("cost_usd") if isinstance(outcome, dict) else None,
+            )
+        self._cost = self._result.cost_usd
+        self._status = (
+            HarnessStatus.COMPLETED
+            if self._result.completed
+            else HarnessStatus.FAILED
+        )
+        self._events.append(HarnessEvent(kind="finished", message="fake finished"))
+
+    def poll_events(self):
+        events, self._events = self._events, []
+        return events
+
+    def status(self):
+        return self._status
+
+    def cost(self):
+        return self._cost
+
+    def diff(self):
+        return self._result.changed_files
+
+    def result(self):
+        return self._result
+
+    def cancel(self):
+        self._status = HarnessStatus.CANCELLED
+
+
+def _ledger_kinds(ledger: Ledger) -> list[str]:
+    return [event.get("kind", "") for event in ledger.read_all()]
+
+
+def _make_env(tmp: Path, tasks: list[Task], **kwargs):
+    repo = tmp / "repo"
+    repo.mkdir(exist_ok=True)
+    for task in tasks:
+        if task.repo is None:
+            task.repo = str(repo)
+    store = StateStore(tmp / "state")
+    ledger = Ledger(store.ledger_path)
+    queue = Queue(tasks, ledger=ledger, stop_after=kwargs.pop("stop_after", None))
+    policy = kwargs.pop("policy", Policy(state_dir=store.state_dir))
+    supervisor = Supervisor(
+        queue,
+        store,
+        ledger,
+        policy,
+        **kwargs,
+    )
+    return supervisor, queue, store, ledger
+
+
+class SupervisorHappyPathTests(unittest.TestCase):
+    def test_stub_harness_happy_path_writes_state_and_ledger(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            supervisor, queue, store, ledger = _make_env(
+                tmp_path,
+                [
+                    Task(
+                        id="t1",
+                        title="First",
+                        model="provider-a/model-a",
+                        commit_required=False,
+                        verify_commands=('python3 -c "print(1)"',),
+                    )
+                ],
+            )
+            report = supervisor.run()
+            self.assertEqual(report.outcome, RunOutcome.COMPLETED)
+            self.assertEqual(queue.get("t1").state, TaskState.DONE)
+            kinds = _ledger_kinds(ledger)
+            for expected in ("start", "cost", "verify_result", "completed"):
+                self.assertIn(expected, kinds)
+            state = json.loads(store.state_path.read_text(encoding="utf-8"))
+            self.assertEqual(state["status"], "completed")
+            self.assertEqual(state["tasks"][0]["state"], "done")
+            self.assertEqual(state["tasks"][0]["model_used"], "provider-a/model-a")
+            self.assertFalse(state["running"])
+
+    def test_verify_failure_retries_are_additional_attempts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            supervisor, queue, store, ledger = _make_env(
+                tmp_path,
+                [
+                    Task(
+                        id="t1",
+                        title="Fails verify",
+                        model="provider-a/model-a",
+                        commit_required=False,
+                        retries=1,
+                        verify_commands=('python3 -c "import sys; sys.exit(2)"',),
+                    )
+                ],
+            )
+            report = supervisor.run()
+            self.assertEqual(report.outcome, RunOutcome.PARTIAL_FAILURE)
+            task = queue.get("t1")
+            self.assertEqual(task.state, TaskState.BLOCKED)
+            self.assertEqual(task.attempts, 2)
+            self.assertEqual(task.last_error, "retries_exhausted")
+            kinds = _ledger_kinds(ledger)
+            self.assertEqual(kinds.count("verify_failed"), 2)
+            self.assertEqual(kinds.count("retry"), 1)
+            self.assertNotIn("model_fallback", kinds)
+
+    def test_dependency_failure_blocks_dependents(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            supervisor, queue, store, ledger = _make_env(
+                tmp_path,
+                [
+                    Task(
+                        id="a",
+                        model="provider-a/model-a",
+                        commit_required=False,
+                        retries=0,
+                        verify_commands=('python3 -c "import sys; sys.exit(1)"',),
+                    ),
+                    Task(
+                        id="b",
+                        model="provider-a/model-a",
+                        deps=("a",),
+                        commit_required=False,
+                    ),
+                ],
+            )
+            report = supervisor.run()
+            self.assertEqual(report.outcome, RunOutcome.PARTIAL_FAILURE)
+            self.assertEqual(queue.get("a").state, TaskState.BLOCKED)
+            self.assertEqual(queue.get("b").state, TaskState.BLOCKED)
+            self.assertIn("dependency_failed:a", queue.get("b").last_error or "")
+            self.assertNotIn("start", [e.get("kind") for e in ledger.read_all() if e.get("task_id") == "b"])
+
+    def test_missing_repo_blocks_task(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            supervisor, queue, store, _ledger = _make_env(
+                tmp_path,
+                [
+                    Task(
+                        id="t1",
+                        model="provider-a/model-a",
+                        repo=str(tmp_path / "does-not-exist"),
+                        commit_required=False,
+                    )
+                ],
+            )
+            report = supervisor.run()
+            self.assertEqual(report.outcome, RunOutcome.PARTIAL_FAILURE)
+            self.assertEqual(queue.get("t1").state, TaskState.BLOCKED)
+            self.assertIn("repo_missing", queue.get("t1").last_error or "")
+
+    def test_restore_skips_completed_tasks_and_runs_remaining(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            store = StateStore(tmp_path / "state")
+            store.save(
+                {
+                    "tasks": [
+                        {"id": "t1", "state": "done", "attempts": 1},
+                        {"id": "t2", "state": "pending", "attempts": 0},
+                    ]
+                }
+            )
+            supervisor, queue, store, ledger = _make_env(
+                tmp_path,
+                [
+                    Task(id="t1", model="provider-a/model-a", commit_required=False),
+                    Task(id="t2", model="provider-a/model-a", commit_required=False),
+                ],
+            )
+            report = supervisor.run()
+            self.assertEqual(report.outcome, RunOutcome.COMPLETED)
+            self.assertEqual(queue.get("t1").state, TaskState.DONE)
+            self.assertEqual(queue.get("t2").state, TaskState.DONE)
+            starts = [
+                event for event in ledger.read_all() if event.get("kind") == "start"
+            ]
+            self.assertEqual([event["task_id"] for event in starts], ["t2"])
+
+
+class SupervisorStopTests(unittest.TestCase):
+    def test_stop_before_run_marks_tasks_stopped_with_reason(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            store = StateStore(tmp_path / "state")
+            store.request_stop("maintenance")
+            supervisor, queue, store, ledger = _make_env(
+                tmp_path,
+                [
+                    Task(id="t1", model="provider-a/model-a", commit_required=False),
+                    Task(id="t2", model="provider-a/model-a", commit_required=False),
+                ],
+            )
+            report = supervisor.run()
+            self.assertEqual(report.outcome, RunOutcome.STOPPED)
+            self.assertEqual(report.stop_reason, "maintenance")
+            self.assertTrue(
+                all(task.state is TaskState.STOPPED for task in queue.tasks())
+            )
+            stops = [
+                event for event in ledger.read_all() if event.get("kind") == "stop"
+            ]
+            self.assertTrue(stops)
+            self.assertEqual(stops[-1]["reason"], "maintenance")
+            state = json.loads(store.state_path.read_text(encoding="utf-8"))
+            self.assertEqual(state["status"], "stopped")
+            self.assertEqual(state["stop_reason"], "maintenance")
+
+    def test_stop_during_active_task_lets_active_finish_and_skips_next(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            store = StateStore(tmp_path / "state")
+
+            def on_start(task, workspace):
+                store.request_stop("operator stop")
+                return HarnessResult(completed=True, exit_code=0)
+
+            supervisor, queue, store, ledger = _make_env(
+                tmp_path,
+                [
+                    Task(id="t1", model="provider-a/model-a", commit_required=False),
+                    Task(id="t2", model="provider-a/model-a", commit_required=False),
+                ],
+                harness_factory=lambda task: FakeHarness(on_start),
+            )
+            report = supervisor.run()
+            self.assertEqual(report.outcome, RunOutcome.STOPPED)
+            self.assertEqual(queue.get("t1").state, TaskState.DONE)
+            self.assertEqual(queue.get("t2").state, TaskState.STOPPED)
+            events = ledger.read_all()
+            self.assertEqual(
+                [e["task_id"] for e in events if e.get("kind") == "start"],
+                ["t1"],
+            )
+            self.assertEqual(events[-1]["kind"], "stop")
+            self.assertEqual(events[-1]["reason"], "operator stop")
+
+    def test_stop_after_boundary_ends_batch_cleanly_before_rest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            supervisor, queue, store, ledger = _make_env(
+                tmp_path,
+                [
+                    Task(id="a", model="provider-a/model-a", commit_required=False),
+                    Task(id="b", model="provider-a/model-a", commit_required=False),
+                ],
+                stop_after="a",
+            )
+            report = supervisor.run()
+            self.assertEqual(report.outcome, RunOutcome.COMPLETED)
+            self.assertTrue(report.boundary_reached)
+            self.assertEqual(report.stop_reason, "stop_after:a")
+            self.assertEqual(queue.get("a").state, TaskState.DONE)
+            self.assertNotEqual(queue.get("b").state, TaskState.DONE)
+            self.assertNotIn(
+                "start",
+                [
+                    e.get("kind")
+                    for e in ledger.read_all()
+                    if e.get("task_id") == "b"
+                ],
+            )
+            state = json.loads(store.state_path.read_text(encoding="utf-8"))
+            self.assertEqual(state["status"], "stopped_after_boundary")
+            self.assertEqual(state["stop_reason"], "stop_after:a")
+            kinds = _ledger_kinds(ledger)
+            self.assertIn("stop_after_reached", kinds)
+            self.assertIn("stop", kinds)
+
+
+class SupervisorCostTests(unittest.TestCase):
+    def test_cost_cap_unknown_estimate_blocks_before_claim(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            policy = Policy(max_task_cost_usd=0.10)
+            supervisor, queue, store, ledger = _make_env(
+                tmp_path,
+                [Task(id="t1", model="provider-a/model-a", commit_required=False)],
+                policy=policy,
+            )
+            report = supervisor.run()
+            self.assertEqual(report.outcome, RunOutcome.COST_STOPPED)
+            self.assertEqual(queue.get("t1").state, TaskState.READY)
+            self.assertEqual(queue.get("t1").attempts, 0)
+            kinds = _ledger_kinds(ledger)
+            self.assertIn("cost_blocked", kinds)
+            self.assertIn("cost_stop", kinds)
+            state = json.loads(store.state_path.read_text(encoding="utf-8"))
+            self.assertEqual(state["status"], "cost_stopped")
+            self.assertIn("cost_cap", state["stop_reason"])
+
+    def test_cost_cap_breach_after_run_hard_stops_without_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            policy = Policy(max_task_cost_usd=0.10)
+            supervisor, queue, store, ledger = _make_env(
+                tmp_path,
+                [
+                    Task(
+                        id="t1",
+                        model="provider-a/model-a",
+                        commit_required=False,
+                        retries=3,
+                    )
+                ],
+                policy=policy,
+                harness_factory=lambda task: OpenCodeHarness(
+                    auto_complete=True,
+                    stub_estimate_usd=0.05,
+                    stub_cost_usd=0.50,
+                ),
+            )
+            report = supervisor.run()
+            self.assertEqual(report.outcome, RunOutcome.COST_STOPPED)
+            task = queue.get("t1")
+            self.assertEqual(task.state, TaskState.BLOCKED)
+            self.assertEqual(task.attempts, 1)
+            self.assertEqual(task.last_error, "cost_cap_exceeded")
+            self.assertEqual(_ledger_kinds(ledger).count("cost_blocked"), 1)
+
+    def test_uncapped_run_records_reported_and_unknown_cost(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            supervisor, queue, _store, ledger = _make_env(
+                tmp_path,
+                [
+                    Task(
+                        id="t1",
+                        model="provider-a/model-a",
+                        commit_required=False,
+                    )
+                ],
+            )
+            report = supervisor.run()
+            self.assertEqual(report.outcome, RunOutcome.COMPLETED)
+            self.assertEqual(report.cost["unknown_count"], 1)
+            self.assertEqual(report.cost["reported_usd"], 0.0)
+
+
+class SupervisorFallbackTests(unittest.TestCase):
+    def test_rate_limit_falls_back_to_next_model(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            seen: list[str] = []
+
+            def behavior(task, workspace):
+                seen.append(task.model or "")
+                if task.model == "provider-a/model-a":
+                    return HarnessResult(
+                        completed=False,
+                        exit_code=1,
+                        error="429 rate limit exceeded",
+                        error_kind="rate_limit",
+                    )
+                return HarnessResult(completed=True, exit_code=0, cost_usd=0.01)
+
+            supervisor, queue, store, ledger = _make_env(
+                tmp_path,
+                [
+                    Task(
+                        id="t1",
+                        model="provider-a/model-a",
+                        fallback_model="provider-a/model-b, provider-b/model-c",
+                        commit_required=False,
+                    )
+                ],
+                harness_factory=lambda task: FakeHarness(behavior),
+            )
+            report = supervisor.run()
+            self.assertEqual(report.outcome, RunOutcome.COMPLETED)
+            self.assertEqual(seen, ["provider-a/model-a", "provider-a/model-b"])
+            events = ledger.read_all()
+            fallback = [e for e in events if e.get("kind") == "model_fallback"]
+            self.assertEqual(len(fallback), 1)
+            self.assertEqual(fallback[0]["to_model"], "provider-a/model-b")
+            completed = [e for e in events if e.get("kind") == "completed"]
+            self.assertEqual(completed[0]["model"], "provider-a/model-b")
+            state = json.loads(store.state_path.read_text(encoding="utf-8"))
+            self.assertEqual(state["tasks"][0]["model_used"], "provider-a/model-b")
+
+    def test_auth_failure_fails_fast_without_fallback_or_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            seen: list[str] = []
+
+            def behavior(task, workspace):
+                seen.append(task.model or "")
+                return HarnessResult(
+                    completed=False,
+                    exit_code=1,
+                    error="401 unauthorized: invalid api key",
+                    error_kind="auth",
+                )
+
+            supervisor, queue, _store, ledger = _make_env(
+                tmp_path,
+                [
+                    Task(
+                        id="t1",
+                        model="provider-a/model-a",
+                        fallback_model="provider-a/model-b",
+                        retries=2,
+                        commit_required=False,
+                    )
+                ],
+                harness_factory=lambda task: FakeHarness(behavior),
+            )
+            report = supervisor.run()
+            self.assertEqual(report.outcome, RunOutcome.PARTIAL_FAILURE)
+            self.assertEqual(seen, ["provider-a/model-a"])
+            task = queue.get("t1")
+            self.assertEqual(task.state, TaskState.FAILED)
+            self.assertEqual(task.attempts, 1)
+            kinds = _ledger_kinds(ledger)
+            self.assertNotIn("model_fallback", kinds)
+            self.assertNotIn("retry", kinds)
+
+    def test_verification_failure_does_not_fall_back(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            seen: list[str] = []
+
+            def behavior(task, workspace):
+                seen.append(task.model or "")
+                return HarnessResult(completed=True, exit_code=0)
+
+            supervisor, queue, _store, ledger = _make_env(
+                tmp_path,
+                [
+                    Task(
+                        id="t1",
+                        model="provider-a/model-a",
+                        fallback_model="provider-a/model-b",
+                        retries=1,
+                        commit_required=False,
+                        verify_commands=('python3 -c "import sys; sys.exit(1)"',),
+                    )
+                ],
+                harness_factory=lambda task: FakeHarness(behavior),
+            )
+            report = supervisor.run()
+            self.assertEqual(report.outcome, RunOutcome.PARTIAL_FAILURE)
+            self.assertEqual(
+                seen, ["provider-a/model-a", "provider-a/model-a"]
+            )
+            self.assertNotIn("model_fallback", _ledger_kinds(ledger))
+
+    def test_profile_model_chain_is_used_with_source_attribution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            profiles = parse_profiles(
+                {
+                    "profiles": {
+                        "profile-a": {
+                            "model": "provider-a/model-a",
+                            "source": "vendor documentation",
+                            "provider": "provider-a",
+                            "fallback": ["provider-a/model-b"],
+                        }
+                    }
+                }
+            )
+            seen: list[str] = []
+
+            def behavior(task, workspace):
+                seen.append(task.model or "")
+                if task.model == "provider-a/model-a":
+                    return HarnessResult(
+                        completed=False,
+                        exit_code=1,
+                        error="quota exceeded",
+                        error_kind="quota",
+                    )
+                return HarnessResult(completed=True, exit_code=0)
+
+            supervisor, queue, _store, ledger = _make_env(
+                tmp_path,
+                [
+                    Task(
+                        id="t1",
+                        model="profile-a",
+                        commit_required=False,
+                    )
+                ],
+                profiles=profiles,
+                harness_factory=lambda task: FakeHarness(behavior),
+            )
+            report = supervisor.run()
+            self.assertEqual(report.outcome, RunOutcome.COMPLETED)
+            self.assertEqual(seen, ["provider-a/model-a", "provider-a/model-b"])
+            start_events = [
+                e for e in ledger.read_all() if e.get("kind") == "start"
+            ]
+            self.assertEqual(start_events[0]["source"], "vendor documentation")
+
+
+class SupervisorCommitTests(unittest.TestCase):
+    def _git_repo(self, root: Path) -> Path:
+        repo = root / "repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        subprocess.run(
+            ["git", "config", "user.name", "Test User"], cwd=repo, check=True
+        )
+        subprocess.run(
+            ["git", "config", "user.email", "test@example.invalid"],
+            cwd=repo,
+            check=True,
+        )
+        (repo / "README.txt").write_text("initial\n", encoding="utf-8")
+        subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "initial"], cwd=repo, check=True)
+        return repo
+
+    def test_verified_work_is_committed_and_push_stays_skipped_by_policy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = self._git_repo(tmp_path)
+            supervisor, queue, store, ledger = _make_env(
+                tmp_path,
+                [
+                    Task(
+                        id="t1",
+                        title="Add change",
+                        model="provider-a/model-a",
+                        repo=str(repo),
+                        branch="experimental",
+                        commit_required=True,
+                    )
+                ],
+                harness_factory=lambda task: OpenCodeHarness(
+                    auto_complete=True, write_files={"change.txt": "verified\n"}
+                ),
+            )
+            report = supervisor.run()
+            self.assertEqual(report.outcome, RunOutcome.COMPLETED)
+            self.assertEqual(queue.get("t1").state, TaskState.DONE)
+            subject = subprocess.run(
+                ["git", "log", "-1", "--pretty=%s"],
+                cwd=repo,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            self.assertIn("autopilot: t1", subject)
+            events = ledger.read_all()
+            self.assertIn("commit", [e.get("kind") for e in events])
+            push_skipped = [
+                e for e in events if e.get("kind") == "push_skipped"
+            ]
+            self.assertEqual(push_skipped[0]["reason"], "push_not_enabled")
+
+    def test_missing_required_commit_leaves_task_verified_not_failed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = self._git_repo(tmp_path)
+            supervisor, queue, store, ledger = _make_env(
+                tmp_path,
+                [
+                    Task(
+                        id="t1",
+                        model="provider-a/model-a",
+                        repo=str(repo),
+                        commit_required=True,
+                    )
+                ],
+            )
+            report = supervisor.run()
+            self.assertEqual(report.outcome, RunOutcome.PARTIAL_FAILURE)
+            self.assertEqual(queue.get("t1").state, TaskState.VERIFIED)
+            kinds = _ledger_kinds(ledger)
+            self.assertIn("missing_commit", kinds)
+            self.assertNotIn("completed", kinds)
+            state = json.loads(store.state_path.read_text(encoding="utf-8"))
+            self.assertEqual(state["tasks"][0]["state"], "verified")
+
+
+if __name__ == "__main__":
+    unittest.main()

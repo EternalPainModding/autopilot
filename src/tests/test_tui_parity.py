@@ -1,0 +1,340 @@
+# SPDX-License-Identifier: Apache-2.0
+"""TUI projection parity with the headless summary and real state files.
+
+Plan section: 5 (TUI projection parity is a tested property) and section 11
+(dashboard parity tests compare output against state/ledger projections).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+_SRC = str(Path(__file__).resolve().parents[1])
+if not sys.path or sys.path[0] != _SRC:
+    sys.path.insert(0, _SRC)
+
+from autopilot.cli.controls import apply_cost_brake, apply_restart_stalled, apply_stop
+from autopilot.cli.headless_summary import summarize_state_dir
+from autopilot.cli.main import ExitCode, main
+from autopilot.core.ledger import Ledger
+from autopilot.core.state import StateStore
+from autopilot.tui import VIEW_ORDER, load_projection, render_screen, render_view
+
+FIXTURE = Path(__file__).resolve().parent / "fixtures" / "sample-tasks.yaml"
+HAS_TEXTUAL = importlib.util.find_spec("textual") is not None
+
+
+def _run_cli(argv: list[str], state_dir: Path, extra_env: dict[str, str] | None = None):
+    out = io.StringIO()
+    err = io.StringIO()
+    env = {
+        "AUTOPILOT_HOME": str(state_dir),
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": os.environ.get("HOME", ""),
+    }
+    if extra_env:
+        env.update(extra_env)
+    with mock.patch.dict(os.environ, env, clear=True):
+        with redirect_stdout(out), redirect_stderr(err):
+            code = main(argv)
+    return code, out.getvalue(), err.getvalue()
+
+
+class TuiParityTests(unittest.TestCase):
+    def test_projection_matches_headless_summary_after_sample_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            code, out, err = _run_cli(
+                [
+                    "run",
+                    "--tasks",
+                    str(FIXTURE),
+                    "--state-dir",
+                    str(state_dir),
+                ],
+                state_dir,
+            )
+            self.assertEqual(code, int(ExitCode.PARTIAL_FAILURE), err)
+            projection = load_projection(state_dir)
+            headless = summarize_state_dir(state_dir)
+            self.assertEqual(projection.to_summary(), headless)
+            self.assertEqual(headless["status"], "stopped_after_boundary")
+            self.assertEqual(
+                [(t["id"], t["state"]) for t in headless["tasks"]],
+                [("t1", "done"), ("t2", "done"), ("t3", "blocked")],
+            )
+            self.assertEqual(headless["stop_reason"], "stop_after:t3")
+            self.assertEqual(headless["cost"]["unknown_count"], 3)
+            # CLI output lines agree with the projection summary.
+            self.assertIn("t1: done", out)
+            self.assertIn("t2: done", out)
+            self.assertIn("t3: blocked", out)
+            self.assertIn("reported_usd:0.0000", out)
+            self.assertIn("unknown:3", out)
+            self.assertIn("stop_reason=stop_after:t3", out)
+            for view in VIEW_ORDER:
+                text = render_screen(view, projection)
+                self.assertTrue(text.strip())
+
+    def test_projection_matches_headless_with_providers_and_profiles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            providers = Path(tmp) / "providers.json"
+            providers.write_text(
+                json.dumps(
+                    {
+                        "providers": [
+                            {
+                                "name": "provider-a",
+                                "base_url": "http://{env:PROVIDER_HOST}:9000/v1",
+                                "api_key_env": "PROVIDER_A_KEY",
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            profiles = Path(tmp) / "model_profiles.json"
+            profiles.write_text(
+                json.dumps(
+                    {
+                        "profiles": {
+                            "profile-a": {
+                                "model": "provider-a/model-a",
+                                "provider": "provider-a",
+                                "source": "vendor documentation",
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            tasks = Path(tmp) / "tasks.yaml"
+            tasks.write_text(
+                "version: 2\n"
+                "defaults:\n"
+                "  repo: .\n"
+                "  branch: experimental\n"
+                "  model: profile-a\n"
+                "  harness: stub\n"
+                "  commit_required: false\n"
+                "tasks:\n"
+                "  - id: t1\n"
+                "    title: Profile task\n"
+                "    prompt: do\n",
+                encoding="utf-8",
+            )
+            code, _out, err = _run_cli(
+                [
+                    "run",
+                    "--tasks",
+                    str(tasks),
+                    "--state-dir",
+                    str(state_dir),
+                    "--providers-config",
+                    str(providers),
+                    "--model-profiles",
+                    str(profiles),
+                ],
+                state_dir,
+                extra_env={
+                    "PROVIDER_HOST": "127.0.0.1",
+                    "PROVIDER_A_KEY": "secret-value",
+                },
+            )
+            self.assertEqual(code, int(ExitCode.OK), err)
+            projection = load_projection(state_dir)
+            self.assertEqual(projection.to_summary(), summarize_state_dir(state_dir))
+            self.assertEqual(projection.providers[0]["name"], "provider-a")
+            self.assertEqual(projection.providers[0]["status"], "configured")
+            self.assertEqual(projection.profiles[0]["name"], "profile-a")
+            self.assertEqual(projection.profiles[0]["source"], "vendor documentation")
+            rendered = render_screen(VIEW_ORDER[3], projection)
+            self.assertIn("provider-a", rendered)
+            self.assertIn("profile-a", rendered)
+            self.assertNotIn("secret-value", rendered)
+
+    def test_mid_state_parity_including_stall_and_stop_controls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            StateStore(state_dir).save(
+                {
+                    "repo": "<your-repo>",
+                    "branch": "experimental",
+                    "mode": "endless",
+                    "status": "running",
+                    "running": True,
+                    "current_task": "t1",
+                    "stop_after": "t2",
+                    "tasks": [
+                        {
+                            "id": "t1",
+                            "state": "running",
+                            "attempts": 1,
+                            "title": "Active",
+                            "model_used": "provider-a/model-a",
+                        },
+                        {
+                            "id": "t2",
+                            "state": "pending",
+                            "attempts": 0,
+                            "title": "Next",
+                        },
+                    ],
+                }
+            )
+            ledger = Ledger(StateStore(state_dir).ledger_path)
+            ledger.append(
+                "start",
+                task_id="t1",
+                attempt=1,
+                model="provider-a/model-a",
+                provider="provider-a",
+                profile="profile-a",
+                source="vendor documentation",
+            )
+            ledger.append(
+                "cost",
+                task_id="t1",
+                amount_usd=0.25,
+                cost_kind="reported",
+                provider="provider-a",
+                model="provider-a/model-a",
+            )
+            projection = load_projection(state_dir)
+            self.assertEqual(projection.to_summary(), summarize_state_dir(state_dir))
+            self.assertEqual(projection.status, "running")
+            self.assertEqual(projection.current_task, "t1")
+            self.assertEqual(projection.mode, "endless")
+            self.assertEqual(projection.stop_after, "t2")
+            self.assertEqual(projection.providers[0]["name"], "provider-a")
+            self.assertEqual(projection.profiles[0]["name"], "profile-a")
+            self.assertIn("t1", render_view(VIEW_ORDER[0], projection))
+
+            apply_stop(state_dir, "operator pause")
+            self.assertEqual(
+                load_projection(state_dir).to_summary(),
+                summarize_state_dir(state_dir),
+            )
+            apply_cost_brake(state_dir, "burn")
+            self.assertEqual(
+                load_projection(state_dir).to_summary(),
+                summarize_state_dir(state_dir),
+            )
+
+    def test_restart_stalled_parity_after_control(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            StateStore(state_dir).save(
+                {
+                    "repo": "<your-repo>",
+                    "branch": "experimental",
+                    "mode": "batch",
+                    "status": "stalled",
+                    "stop_reason": "stall:t1",
+                    "running": False,
+                    "tasks": [
+                        {
+                            "id": "t1",
+                            "state": "failed",
+                            "attempts": 1,
+                            "title": "Stalled",
+                            "last_error": "harness_failed:stall: no activity",
+                        }
+                    ],
+                }
+            )
+            ledger = Ledger(StateStore(state_dir).ledger_path)
+            ledger.append(
+                "stall_detected",
+                task_id="t1",
+                policy="end_run",
+                window_s=10,
+                empty_windows=1,
+                pgid=999,
+            )
+            ledger.append("stall_end_run", task_id="t1", reason="stall:t1")
+            before = load_projection(state_dir).to_summary()
+            self.assertEqual(before, summarize_state_dir(state_dir))
+            self.assertTrue(before["stall"]["detected"])
+            result = apply_restart_stalled(state_dir, "retry")
+            self.assertTrue(result.ok, result.message)
+            after = load_projection(state_dir).to_summary()
+            self.assertEqual(after, summarize_state_dir(state_dir))
+            self.assertFalse(after["stall"]["detected"])
+            self.assertTrue(after["stall"]["cleared"])
+            self.assertEqual(after["tasks"][0]["state"], "ready")
+
+    def test_headless_summary_is_read_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            StateStore(state_dir).save(
+                {"repo": "<your-repo>", "tasks": [{"id": "t1", "state": "done"}]}
+            )
+            Ledger(StateStore(state_dir).ledger_path).append(
+                "completed", task_id="t1"
+            )
+            before = {
+                name: (state_dir / name).read_bytes()
+                for name in ("state.json", "ledger.jsonl")
+            }
+            summarize_state_dir(state_dir)
+            load_projection(state_dir)
+            after = {
+                name: (state_dir / name).read_bytes()
+                for name in ("state.json", "ledger.jsonl")
+            }
+            self.assertEqual(before, after)
+
+
+@unittest.skipUnless(HAS_TEXTUAL, "textual is not installed")
+class TextualParityTests(unittest.TestCase):
+    def test_textual_widgets_match_pure_projection_for_every_view(self):
+        from autopilot.tui import build_app, render_header
+        from textual.widgets import Static
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            code, _out, err = _run_cli(
+                ["run", "--tasks", str(FIXTURE), "--state-dir", str(state_dir)],
+                state_dir,
+            )
+            self.assertEqual(code, int(ExitCode.PARTIAL_FAILURE), err)
+            projection = load_projection(state_dir)
+
+            async def scenario():
+                app = build_app(state_dir, refresh_s=0)
+                async with app.run_test(size=(140, 45)) as pilot:
+                    await pilot.pause()
+                    for key, view in zip("12345", VIEW_ORDER):
+                        await pilot.press(key)
+                        await pilot.pause()
+                        self.assertEqual(
+                            app.plain_header_text(),
+                            render_header(projection),
+                        )
+                        self.assertEqual(
+                            app.plain_body_text(),
+                            render_view(view, projection, selection=0),
+                        )
+                        self.assertIn(
+                            "repo=",
+                            str(app.query_one("#header", Static).content),
+                        )
+                        self.assertEqual(app.projection.to_summary(), summarize_state_dir(state_dir))
+
+            asyncio.run(scenario())
+
+
+if __name__ == "__main__":
+    unittest.main()

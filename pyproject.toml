@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "autopilot"
+version = "0.2.0"
+description = "Self-hosted, provider-agnostic orchestration tool for supervised coding agents."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Autopilot contributors" }]
+dependencies = [
+    "pyyaml==6.0.4",
+    "textual==8.2.8",
+]
+
+[project.scripts]
+autopilot = "autopilot.cli.main:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["autopilot*"]

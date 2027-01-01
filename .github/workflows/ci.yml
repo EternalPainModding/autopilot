@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: Apache-2.0
+# CI for Autopilot (branch `main`): installs the product exactly like a user
+# would (.venv + pip install -e .), then runs the shared release gate
+# (`bin/autopilot-check` -> `autopilot check`). Same gates for everyone
+# (plan section 11) - CLI tested on every push.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install product from hashed lock (venv + editable, like a user would)
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install --require-hashes -r src/requirements.lock
+          .venv/bin/python -m pip install --no-deps -e .
+      - name: Release gate (lockfile + unit tests + real CLI/watchdog/health smoke)
+        run: bin/autopilot-check
+      - name: CLI as installed product (console script)
+        run: |
+          .venv/bin/autopilot --help
+          .venv/bin/autopilot run --dry-run --tasks src/tests/fixtures/sample-tasks.yaml --state-dir /tmp/ci-state
+          .venv/bin/autopilot tui --state-dir /tmp/ci-state --export-snapshot

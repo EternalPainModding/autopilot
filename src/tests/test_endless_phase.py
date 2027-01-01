@@ -1,0 +1,469 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Endless-phase rotation, memory, snapshot, progress hooks, failure cap.
+
+Plan section: 4 (endless mode: theme rotation, persistent memory,
+snapshot_before_start, check_progress, failure limit ends the phase, clean
+stop at stop_after or STOP) and section 11 (endless transition tests).
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+_SRC = str(Path(__file__).resolve().parents[1])
+if not sys.path or sys.path[0] != _SRC:
+    sys.path.insert(0, _SRC)
+
+from autopilot.core.errors import ConfigError
+from autopilot.core.ledger import Ledger
+from autopilot.core.models import Task, TaskState
+from autopilot.core.policy import Policy
+from autopilot.core.queue import Queue
+from autopilot.core.registry import parse_registry_mapping
+from autopilot.core.state import StateStore
+from autopilot.harness.adapter import (
+    HarnessAdapter,
+    HarnessEvent,
+    HarnessResult,
+    HarnessStatus,
+)
+from autopilot.supervisor import RunOutcome, Supervisor
+
+
+class RecordingHarness(HarnessAdapter):
+    name = "recording"
+
+    def __init__(self, task: Task, behavior):
+        self.task = task
+        self.behavior = behavior
+        self._status = HarnessStatus.IDLE
+        self._events: list[HarnessEvent] = []
+        self._result = HarnessResult(completed=False)
+
+    def start(self, task, workspace):
+        self.task = task
+        self._status = HarnessStatus.RUNNING
+        self._events.append(HarnessEvent(kind="started", message="recording started"))
+        outcome = self.behavior(task, workspace)
+        if isinstance(outcome, HarnessResult):
+            self._result = outcome
+        else:
+            self._result = HarnessResult(completed=bool(outcome), exit_code=0)
+        self._status = (
+            HarnessStatus.COMPLETED
+            if self._result.completed
+            else HarnessStatus.FAILED
+        )
+
+    def poll_events(self):
+        events, self._events = self._events, []
+        return events
+
+    def status(self):
+        return self._status
+
+    def cost(self):
+        return self._result.cost_usd
+
+    def diff(self):
+        return self._result.changed_files
+
+    def result(self):
+        return self._result
+
+    def cancel(self):
+        self._status = HarnessStatus.CANCELLED
+
+
+def _run_endless(
+    tmp: Path,
+    *,
+    repos: list[str],
+    behavior,
+    max_consecutive_failures: int = 2,
+    max_rounds: int = 3,
+    themes=None,
+    check_progress: bool = False,
+    snapshot_before_start: bool = True,
+    tasks=None,
+    stop_after=None,
+    progress_hooks=None,
+    store_hook=None,
+):
+    mapping = {
+        "version": 2,
+        "defaults": {
+            "repo": repos[0],
+            "branch": "experimental",
+            "model": "provider-a/model-a",
+            "commit_required": False,
+            "retries": 0,
+            "stall_seconds": 60,
+        },
+        "tasks": tasks or [],
+        "endless": {
+            "enabled": True,
+            "model": "provider-a/model-a",
+            "repos": [{"repo": repo, "label": Path(repo).name} for repo in repos],
+            "max_consecutive_failures": max_consecutive_failures,
+            "sleep_seconds": 0,
+            "max_rounds": max_rounds,
+            "snapshot_before_start": snapshot_before_start,
+            "check_progress": check_progress,
+        },
+    }
+    if themes is not None:
+        mapping["endless"]["themes"] = themes
+    if stop_after is not None:
+        mapping["stop_after"] = stop_after
+    registry = parse_registry_mapping(mapping)
+    state_dir = tmp / "state"
+    store = StateStore(state_dir)
+    ledger = Ledger(store.ledger_path)
+    queue = Queue(registry.tasks, ledger=ledger, stop_after=registry.stop_after)
+    records: list[Task] = []
+
+    def factory(task: Task) -> HarnessAdapter:
+        harness = RecordingHarness(task, behavior)
+        original_start = harness.start
+
+        def start_with_record(started_task, workspace):
+            records.append(started_task)
+            if store_hook is not None:
+                store_hook(store, len(records), started_task)
+            original_start(started_task, workspace)
+
+        harness.start = start_with_record  # type: ignore[method-assign]
+        return harness
+
+    supervisor = Supervisor(
+        queue,
+        store,
+        ledger,
+        Policy(state_dir=state_dir),
+        registry=registry,
+        harness_factory=factory,
+        progress_hooks=progress_hooks,
+        poll_interval_s=0.01,
+    )
+    report = supervisor.run()
+    return supervisor, report, queue, store, ledger, records, registry
+
+
+class EndlessRegistryTests(unittest.TestCase):
+    def test_endless_extended_fields_and_task_stall_fields_parse(self):
+        registry = parse_registry_mapping(
+            {
+                "version": 2,
+                "defaults": {"stall_policy": "wait", "stall_windows": 2},
+                "tasks": [{"id": "a"}],
+                "endless": {
+                    "enabled": True,
+                    "model": "provider-a/model-a",
+                    "repos": [{"repo": ".", "model": "provider-a/model-b"}],
+                    "themes": [{"name": "t1", "prompt": "p1"}, "t2"],
+                    "snapshot_before_start": False,
+                    "check_progress": True,
+                    "max_rounds": 2,
+                    "harness": "stub",
+                    "verify_commands": ["true"],
+                    "commit_required": False,
+                    "verify": False,
+                    "retries": 1,
+                    "max_consecutive_failures": 3,
+                    "sleep_seconds": 0,
+                },
+            }
+        )
+        task = registry.get("a")
+        self.assertEqual(task.stall_policy, "wait")
+        self.assertEqual(task.stall_windows, 2)
+        endless = registry.endless
+        self.assertTrue(endless.enabled)
+        self.assertEqual(endless.themes, ({"name": "t1", "prompt": "p1"}, "t2"))
+        self.assertFalse(endless.snapshot_before_start)
+        self.assertTrue(endless.check_progress)
+        self.assertEqual(endless.max_rounds, 2)
+        self.assertEqual(endless.harness, "stub")
+        self.assertEqual(endless.verify_commands, ("true",))
+        self.assertFalse(endless.commit_required)
+        self.assertFalse(endless.verify)
+        self.assertEqual(endless.retries, 1)
+        with self.assertRaises(ConfigError):
+            parse_registry_mapping(
+                {
+                    "tasks": [],
+                    "endless": {
+                        "enabled": True,
+                        "model": "provider-a/model-a",
+                        "max_rounds": -1,
+                    },
+                }
+            )
+
+
+class EndlessPhaseTests(unittest.TestCase):
+    def test_rotation_memory_snapshot_and_clean_max_rounds_end(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo_a = root / "repo-a"
+            repo_b = root / "repo-b"
+            repo_a.mkdir()
+            repo_b.mkdir()
+            _sup, report, queue, store, ledger, records, _reg = _run_endless(
+                root,
+                repos=[str(repo_a), str(repo_b)],
+                behavior=lambda task, workspace: True,
+                max_rounds=3,
+                themes=["alpha", "beta"],
+            )
+            self.assertEqual(report.outcome, RunOutcome.COMPLETED)
+            self.assertEqual(report.endless["rounds"], 3)
+            self.assertEqual(report.endless["end_reason"], "max_rounds")
+            self.assertEqual(
+                [task.repo for task in records],
+                [str(repo_a), str(repo_b), str(repo_a)],
+            )
+            self.assertTrue(all(task.model == "provider-a/model-a" for task in records))
+            self.assertIn("alpha", records[0].prompt)
+            self.assertIn("beta", records[1].prompt)
+            self.assertIn("Round 1", records[1].prompt)  # memory feeds next round
+            memory = (store.state_dir / "endless-memory.md").read_text(encoding="utf-8")
+            self.assertEqual(memory.count("## ["), 3)
+            self.assertIn("(alpha)", memory)
+            self.assertIn("(beta)", memory)
+            snapshot_path = store.state_dir / "endless-snapshot.json"
+            self.assertTrue(snapshot_path.exists())
+            snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+            self.assertEqual(snapshot["kind"], "endless_snapshot")
+            self.assertTrue(snapshot["endless"]["enabled"])
+            events = ledger.read_all()
+            kinds = [event["kind"] for event in events]
+            for expected in (
+                "endless_snapshot",
+                "endless_phase_start",
+                "endless_round_start",
+                "endless_theme",
+                "endless_memory",
+                "endless_max_rounds_reached",
+                "endless_phase_end",
+            ):
+                self.assertIn(expected, kinds)
+            self.assertEqual(kinds.count("endless_round_start"), 3)
+            self.assertEqual(kinds.count("endless_memory"), 3)
+            themes = [
+                event["theme"] for event in events if event["kind"] == "endless_theme"
+            ]
+            self.assertEqual(themes, ["alpha", "beta", "alpha"])
+            end = [e for e in events if e["kind"] == "endless_phase_end"][-1]
+            self.assertEqual(end["reason"], "max_rounds")
+            self.assertEqual(end["rounds"], 3)
+            self.assertEqual([task.id for task in queue.tasks()],
+                             ["endless-0001", "endless-0002", "endless-0003"])
+            self.assertTrue(all(task.state is TaskState.DONE for task in queue.tasks()))
+            state = json.loads(store.state_path.read_text(encoding="utf-8"))
+            self.assertEqual(state["status"], "completed")
+            self.assertEqual(state["endless_phase"]["rounds"], 3)
+
+    def test_max_consecutive_failures_ends_phase_without_reset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            _sup, report, queue, store, ledger, records, _reg = _run_endless(
+                root,
+                repos=[str(repo)],
+                behavior=lambda task, workspace: HarnessResult(
+                    completed=False,
+                    exit_code=1,
+                    error="config error: broken",
+                    error_kind="config",
+                ),
+                max_consecutive_failures=2,
+                max_rounds=10,
+            )
+            self.assertEqual(report.outcome, RunOutcome.PARTIAL_FAILURE)
+            self.assertEqual(len(records), 2)
+            events = ledger.read_all()
+            kinds = [event["kind"] for event in events]
+            self.assertEqual(kinds.count("endless_failure"), 2)
+            self.assertEqual(kinds.count("endless_aborted"), 1)
+            failures = [e for e in events if e["kind"] == "endless_failure"]
+            self.assertEqual([e["consecutive"] for e in failures], [1, 2])
+            end = [e for e in events if e["kind"] == "endless_phase_end"][-1]
+            self.assertEqual(end["reason"], "max_consecutive_failures")
+            self.assertEqual(end["rounds"], 2)
+            memory = (store.state_dir / "endless-memory.md").read_text(encoding="utf-8")
+            self.assertEqual(memory.count("## ["), 2)
+            self.assertEqual(queue.get("endless-0001").state, TaskState.FAILED)
+            self.assertEqual(queue.get("endless-0002").state, TaskState.FAILED)
+
+    def test_success_resets_consecutive_failure_counter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            outcomes = [False, True, False, False, True]
+            index = {"value": 0}
+
+            def behavior(task, workspace):
+                ok = outcomes[min(index["value"], len(outcomes) - 1)]
+                index["value"] += 1
+                return HarnessResult(
+                    completed=ok,
+                    exit_code=0 if ok else 1,
+                    error=None if ok else "config error: broken",
+                    error_kind=None if ok else "config",
+                )
+
+            _sup, report, _queue, _store, ledger, records, _reg = _run_endless(
+                root,
+                repos=[str(repo)],
+                behavior=behavior,
+                max_consecutive_failures=2,
+                max_rounds=10,
+            )
+            self.assertEqual(len(records), 4)
+            self.assertEqual(report.outcome, RunOutcome.PARTIAL_FAILURE)
+            failures = [
+                e for e in ledger.read_all() if e["kind"] == "endless_failure"
+            ]
+            self.assertEqual([e["consecutive"] for e in failures], [1, 1, 2])
+            self.assertEqual(failures[-1]["round"], 4)
+
+    def test_check_progress_hook_no_progress_counts_toward_failure_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            contexts: list[dict] = []
+
+            def hook(context):
+                contexts.append(dict(context))
+                return {"progress": False, "detail": "no meaningful diff"}
+
+            _sup, report, _queue, store, ledger, records, _reg = _run_endless(
+                root,
+                repos=[str(repo)],
+                behavior=lambda task, workspace: True,
+                max_consecutive_failures=1,
+                max_rounds=5,
+                check_progress=True,
+                progress_hooks=[hook],
+            )
+            self.assertEqual(len(records), 1)
+            self.assertEqual(report.outcome, RunOutcome.PARTIAL_FAILURE)
+            self.assertEqual(len(contexts), 1)
+            for key in ("round", "task", "repo", "workspace", "result", "changed"):
+                self.assertIn(key, contexts[0])
+            events = ledger.read_all()
+            kinds = [event["kind"] for event in events]
+            self.assertIn("endless_no_progress", kinds)
+            self.assertIn("endless_aborted", kinds)
+            no_progress = next(
+                e for e in events if e["kind"] == "endless_no_progress"
+            )
+            self.assertEqual(no_progress["details"], ["no meaningful diff"])
+            end = [e for e in events if e["kind"] == "endless_phase_end"][-1]
+            self.assertEqual(end["reason"], "max_consecutive_failures")
+            memory = (store.state_dir / "endless-memory.md").read_text(encoding="utf-8")
+            self.assertIn("- progress: no", memory)
+
+    def test_progress_hook_true_allows_rounds_to_continue(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            _sup, report, _queue, _store, ledger, records, _reg = _run_endless(
+                root,
+                repos=[str(repo)],
+                behavior=lambda task, workspace: True,
+                max_consecutive_failures=1,
+                max_rounds=2,
+                check_progress=True,
+                progress_hooks=[lambda ctx: (True, "changed")],
+            )
+            self.assertEqual(len(records), 2)
+            self.assertEqual(report.outcome, RunOutcome.COMPLETED)
+            kinds = [e["kind"] for e in ledger.read_all()]
+            self.assertEqual(kinds.count("endless_progress"), 2)
+            self.assertNotIn("endless_no_progress", kinds)
+
+    def test_stop_during_endless_ends_phase_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+
+            def store_hook(store, count, task):
+                if count == 1:
+                    store.request_stop("operator endless stop")
+
+            _sup, report, queue, store, ledger, records, _reg = _run_endless(
+                root,
+                repos=[str(repo)],
+                behavior=lambda task, workspace: True,
+                max_rounds=5,
+                store_hook=store_hook,
+            )
+            self.assertEqual(len(records), 1)
+            self.assertEqual(report.outcome, RunOutcome.STOPPED)
+            self.assertEqual(report.stop_reason, "operator endless stop")
+            events = ledger.read_all()
+            kinds = [event["kind"] for event in events]
+            self.assertIn("endless_stop_requested", kinds)
+            self.assertIn("stop", kinds)
+            end = [e for e in events if e["kind"] == "endless_phase_end"][-1]
+            self.assertEqual(end["reason"], "stop")
+            state = json.loads(store.state_path.read_text(encoding="utf-8"))
+            self.assertEqual(state["status"], "stopped")
+            self.assertEqual(state["stop_reason"], "operator endless stop")
+            self.assertEqual(queue.get("endless-0001").state, TaskState.DONE)
+
+    def test_stop_after_boundary_ends_batch_before_endless_phase(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            _sup, report, queue, store, ledger, records, _reg = _run_endless(
+                root,
+                repos=[str(repo)],
+                behavior=lambda task, workspace: True,
+                max_rounds=5,
+                tasks=[{"id": "t1", "title": "one", "prompt": "do one"}],
+                stop_after="t1",
+            )
+            self.assertEqual(report.outcome, RunOutcome.COMPLETED)
+            self.assertTrue(report.boundary_reached)
+            self.assertEqual([task.id for task in records], ["t1"])
+            kinds = [event["kind"] for event in ledger.read_all()]
+            self.assertNotIn("endless_phase_start", kinds)
+            self.assertNotIn("endless_round_start", kinds)
+            self.assertFalse((store.state_dir / "endless-memory.md").exists())
+            self.assertFalse((store.state_dir / "endless-snapshot.json").exists())
+            self.assertEqual([task.id for task in queue.tasks()], ["t1"])
+
+    def test_snapshot_before_start_false_skips_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            _sup, report, _queue, store, ledger, _records, _reg = _run_endless(
+                root,
+                repos=[str(repo)],
+                behavior=lambda task, workspace: True,
+                max_rounds=1,
+                snapshot_before_start=False,
+            )
+            self.assertEqual(report.outcome, RunOutcome.COMPLETED)
+            self.assertFalse((store.state_dir / "endless-snapshot.json").exists())
+            kinds = [event["kind"] for event in ledger.read_all()]
+            self.assertNotIn("endless_snapshot", kinds)
+
+
+if __name__ == "__main__":
+    unittest.main()
