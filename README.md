@@ -1,6 +1,10 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
 <p align="center">
+  🇬🇧 English · <a href="README.de.md">🇩🇪 Deutsch</a>
+</p>
+
+<p align="center">
   <img src="docs/media/banner.png" alt="Autopilot — self-hosted coding-agent orchestration" width="860">
 </p>
 
