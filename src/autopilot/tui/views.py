@@ -639,6 +639,7 @@ class Projection:
     alerts: dict[str, Any] = field(default_factory=dict)
     supervision: dict[str, Any] = field(default_factory=dict)
     endless: dict[str, Any] = field(default_factory=dict)
+    endless_phase: dict[str, Any] | None = None
     banner_enabled: bool = False
     high_contrast: bool = False
     monochrome: bool = False
@@ -654,6 +655,11 @@ class Projection:
             "repo": self.repo,
             "branch": self.branch,
             "mode": self.mode,
+            "endless_phase": (
+                dict(self.endless_phase)
+                if self.endless_phase is not None
+                else None
+            ),
             "status": self.status,
             "supervisor_status": self.supervisor_status,
             "stop_requested": self.stop_requested,
@@ -935,6 +941,12 @@ def load_projection(
         ],
     }
     endless = state.get("endless") if isinstance(state.get("endless"), dict) else {}
+    endless_phase_raw = state.get("endless_phase")
+    endless_phase = (
+        scrub(endless_phase_raw)
+        if isinstance(endless_phase_raw, dict)
+        else None
+    )
     return Projection(
         state_dir=state_dir,
         repo=str(state.get("repo") or "<your-repo>"),
@@ -961,6 +973,7 @@ def load_projection(
         alerts=alerts,
         supervision=supervision,
         endless=dict(endless),
+        endless_phase=endless_phase,
         banner_enabled=bool(banner),
         high_contrast=high_contrast,
         monochrome=monochrome,

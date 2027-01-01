@@ -125,6 +125,11 @@ def summarize_state_dir(state_dir: Path) -> dict[str, Any]:
         "repo": str(state.get("repo") or "<your-repo>"),
         "branch": str(state.get("branch") or "<branch>"),
         "mode": str(state.get("mode") or "batch"),
+        "endless_phase": (
+            scrub(state.get("endless_phase"))
+            if isinstance(state.get("endless_phase"), dict)
+            else None
+        ),
         "status": status,
         "supervisor_status": raw_status or "idle",
         "stop_requested": stop_requested,

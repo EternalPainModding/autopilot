@@ -233,6 +233,50 @@ class TuiParityTests(unittest.TestCase):
                 summarize_state_dir(state_dir),
             )
 
+    def test_endless_phase_summary_parity(self):
+        # Regression: state.json persists the endless phase outcome, but the
+        # headless/TUI summaries dropped it, so the end reason and counts were
+        # invisible outside the subprocess report.
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            StateStore(state_dir).save(
+                {
+                    "repo": "<your-repo>",
+                    "branch": "experimental",
+                    "mode": "endless",
+                    "status": "completed",
+                    "running": False,
+                    "endless_phase": {
+                        "ran": True,
+                        "end_reason": "max_rounds",
+                        "rounds": 3,
+                        "failures": 0,
+                    },
+                    "tasks": [],
+                }
+            )
+            projection = load_projection(state_dir)
+            summary = summarize_state_dir(state_dir)
+            self.assertEqual(projection.to_summary(), summary)
+            self.assertEqual(summary["endless_phase"]["end_reason"], "max_rounds")
+            self.assertEqual(summary["endless_phase"]["rounds"], 3)
+            self.assertEqual(summary["endless_phase"]["failures"], 0)
+            # Empty dict must stay an empty dict on both sides (parity).
+            StateStore(state_dir).save(
+                {
+                    "repo": "<your-repo>",
+                    "branch": "experimental",
+                    "mode": "endless",
+                    "status": "completed",
+                    "running": False,
+                    "endless_phase": {},
+                    "tasks": [],
+                }
+            )
+            empty_summary = summarize_state_dir(state_dir)
+            self.assertEqual(load_projection(state_dir).to_summary(), empty_summary)
+            self.assertEqual(empty_summary["endless_phase"], {})
+
     def test_restart_stalled_parity_after_control(self):
         with tempfile.TemporaryDirectory() as tmp:
             state_dir = Path(tmp)
