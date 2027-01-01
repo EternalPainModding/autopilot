@@ -36,15 +36,13 @@ state file and append-only ledger.
 yours. No cloud account, no hosted control plane, no telemetry; secrets live in
 the environment and are never written to config, state, or logs.
 
-## Demo: the verified loop
 
 <p align="center">
-  <img src="docs/media/demo-verified-loop.gif" alt="Autopilot demo: hand it a task list, the agent works through it, verified work is committed" width="820">
+  <img src="docs/media/demo-loop.gif" alt="Autopilot demo: task 1 passes verification and commits; task 2 fails the verify gate and is not committed" width="820">
 </p>
 <p align="center">
-  <sub>From a real run, three steps: <b>1</b> hand it a repository and a task list &middot;
-  <b>2</b> the agent works through the tasks, verifying each one &middot;
-  <b>3</b> verified work lands as a commit — work that fails verification is never committed.</sub>
+  <sub>Recorded from a real run: task 1 passes verification and is committed;
+  task 2 fails the verify gate and is not committed (run exits 1).</sub>
 </p>
 
 
