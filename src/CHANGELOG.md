@@ -21,11 +21,17 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
 - **Workspace fingerprint exclusions:** `workspace_fingerprint` now honors
   single-file exclusion paths, not just directory subtrees (state files and
   lockfiles can be excluded without affecting progress detection).
+- **Commit survives index-only phantoms:** when a task creates a file, stages
+  it, then deletes it, the index-only entry has no worktree content and no
+  HEAD version. It is now skipped (and dropped from the index when introduced
+  during the task), so the commit still includes the task's real edits
+  instead of failing with a pathspec error and discarding them.
 
 ### Tests
 
 - Regression coverage for the endless cost-cap `stop_reason` invariant, TUI
-  endless-phase rendering, and single-file fingerprint exclusion.
+  endless-phase rendering, single-file fingerprint exclusion, and the
+  index-only phantom commit case.
 
 ## [0.2.1] — 2027-01-01
 

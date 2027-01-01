@@ -349,6 +349,47 @@ class GitSafetyTests(unittest.TestCase):
             parents = _git(repo, "rev-list", "--parents", "-n", "1", "HEAD").stdout.split()
             self.assertEqual(parents[1], head_before)
 
+    def test_commit_ignores_index_only_path_staged_then_deleted(self):
+        # Regression: a task that creates a new file, ``git add``s it, then
+        # deletes it leaves an index-only entry with no worktree content and
+        # no HEAD version. Treating it as task output made the commit fail
+        # with a pathspec error and dropped every other change. The phantom
+        # must be skipped (and dropped from the index when introduced by the
+        # task) while the real edit still commits.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp), branch="experimental")
+            (repo / "tracked.txt").write_text("one\n", encoding="utf-8")
+            _git(repo, "add", "tracked.txt")
+            _git(repo, "commit", "-q", "-m", "base")
+            head_before = current_head(repo)
+            snapshot = pre_task_snapshot(repo)
+
+            (repo / "tracked.txt").write_text("two\n", encoding="utf-8")
+            (repo / "scratch.tmp").write_text("scratch\n", encoding="utf-8")
+            _git(repo, "add", "scratch.tmp")
+            (repo / "scratch.tmp").unlink()
+
+            result = commit_verified_work(
+                Task(id="t1", commit_required=True),
+                repo,
+                base_head=head_before,
+                pre_snapshot=snapshot,
+            )
+            self.assertTrue(result.commit_present, result.reason)
+            self.assertEqual(result.reason, "committed")
+            self.assertEqual(_git(repo, "show", "HEAD:tracked.txt").stdout, "two\n")
+            files = set(
+                _git(repo, "show", "--name-only", "--pretty=format:", "HEAD")
+                .stdout.split()
+            )
+            self.assertEqual(files, {"tracked.txt"})
+            # The index-only phantom is dropped rather than committed or
+            # left behind as a dangling staged entry.
+            self.assertEqual(_git(repo, "diff", "--cached", "--name-only").stdout, "")
+            self.assertNotIn(
+                "scratch.tmp", _git(repo, "status", "--porcelain").stdout
+            )
+
     def test_commit_handles_task_filename_starting_with_colon(self):
         # Regression: a produced path beginning with ":" is pathspec magic to
         # git and must be added/committed literally instead of aborting the

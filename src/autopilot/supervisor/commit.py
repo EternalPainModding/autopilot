@@ -421,13 +421,28 @@ def _is_excluded_path(path: str, prefixes: tuple[str, ...]) -> bool:
     return False
 
 
+def _tracked_in_head(workspace: Path, path: str) -> bool:
+    """Whether git still tracks ``path`` in HEAD."""
+    completed = _git(workspace, "cat-file", "-e", f"HEAD:{path}")
+    return completed.returncode == 0
+
+
 def task_produced_paths(
     workspace: Path,
     pre_snapshot: dict[str, str] | None,
     *,
     exclude_paths: tuple[Path | str, ...] = (),
 ) -> list[str]:
-    """Return paths changed/created during the task, excluding state dirs."""
+    """Return paths changed/created during the task, excluding state dirs.
+
+    A path missing from the worktree is only committable when HEAD still
+    tracks it (a deletion). An index-only ghost -- staged in the index but
+    absent from the worktree and never in HEAD, such as a new file the task
+    staged and then deleted -- cannot be committed and would otherwise make
+    the commit pathspec fail, dropping unrelated task changes. Task-
+    introduced ghosts are also removed from the index so the worktree/index
+    stay consistent; pre-existing index entries are left untouched.
+    """
     current = _dirty_fingerprints(Path(workspace))
     before = pre_snapshot or {}
     prefixes = _relative_exclude_prefixes(workspace, exclude_paths)
@@ -436,6 +451,21 @@ def task_produced_paths(
         if _is_excluded_path(path, prefixes):
             continue
         if path not in before or before[path] != fingerprint:
+            target = workspace / path
+            if not (target.exists() or target.is_symlink()):
+                if not _tracked_in_head(workspace, path):
+                    if path not in before:
+                        # Introduced during the task (not part of the
+                        # pre-task snapshot): drop the stale index entry.
+                        _git(
+                            workspace,
+                            "reset",
+                            "-q",
+                            "--",
+                            path,
+                            literal_pathspecs=True,
+                        )
+                    continue
             produced.append(path)
     return produced
 
