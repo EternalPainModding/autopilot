@@ -39,11 +39,18 @@ the environment and are never written to config, state, or logs.
 ## Demo: full loop (fail gate + commit)
 
 <p align="center">
-  <img src="docs/media/demo-loop.gif" alt="Autopilot demo: task 1 passes verification and commits; task 2 fails the verify gate and is not committed" width="820">
+  <img src="docs/media/demo-step1-run.png" alt="Terminal: autopilot run --tasks tasks.yaml --state-dir autopilot-state" width="820">
 </p>
 <p align="center">
-  <sub>Recorded from a real run: task 1 passes verification and is committed;
-  task 2 fails the verify gate and is not committed (run exits 1).</sub>
+  <sub><b>1 &mdash; run it</b>: give it a repository and a task list.</sub>
+</p>
+
+<p align="center">
+  <img src="docs/media/demo-step2-result.png" alt="Terminal: the result — the verified task was committed, the failing task was not" width="820">
+</p>
+<p align="center">
+  <sub><b>2 &mdash; the result</b>: only verified work is committed; the failing task is
+  left alone (run exits 1). From a real run.</sub>
 </p>
 
 ## Who this is for — and who it is not for
