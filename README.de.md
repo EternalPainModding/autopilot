@@ -16,49 +16,95 @@
 </p>
 
 <p align="center">
-  <strong>Autopilot erledigt deine Computer-Aufgaben automatisch. Du schreibst auf, was gemacht werden soll — Autopilot macht's.</strong>
+  <strong>Ein Repository, eine Aufgabenliste: Autopilot lässt deinen Coding-Agenten laufen, prüft die Arbeit, committet was besteht, und macht weiter.</strong>
 </p>
 
 <p align="center">
-  <img src="docs/media/tui-queue.png" alt="Autopilot im Terminal mit einer Liste von Aufgaben" width="780">
+  <img src="docs/media/tui-queue.png" alt="Autopilot Terminal-Ansicht — Batch/Queue" width="780">
 </p>
 <p align="center">
-  <sub>So sieht Autopilot im Terminal aus (dem schwarzen Textfenster): Du siehst alle Aufgaben und was gerade passiert.</sub>
+  <sub>Terminal-Ansicht: Live-Queue, Ledger, Kosten, Provider-Status und Health.</sub>
 </p>
 
-## Was es für dich tut
+Autopilot ist ein selbst gehostetes, provider-unabhängiges Orchestrierungstool
+für Coding-Agenten. Es arbeitet eine Aufgabenliste gegen dein Repository ab,
+prüft jede Änderung mit deinen Verify-Befehlen und committet oder pusht nur,
+wenn deine Policy es erlaubt.
 
-- **Du sagst, was du willst.** Schreibe deine Aufgaben in eine einfache Liste.
-- **Autopilot arbeitet sie ab.** Eine Aufgabe nach der anderen, ohne dass du daneben sitzen musst.
-- **Es prüft, ob es geklappt hat.** Nur wenn ein Test klappt, wird die Änderung gespeichert.
+**Self-hosted und BYOK.** Dein Repository, deine Keys, dein Endpoint, deine
+Runtime und dein Stop-Knopf bleiben bei dir. Kein Cloud-Konto, keine gehostete
+Control Plane, keine Telemetrie; Secrets bleiben in der Umgebung und nie in
+Config, State oder Logs.
 
-## So startest du
+## Features
+
+- **Batch- und Endless-Modus** — `tasks.yaml`-Queue mit Abhängigkeiten und
+  Retries oder betreute Runden mit selbst gewählter Arbeit.
+- **Verifizierte Commits** — Verify-Befehle müssen vor jedem Commit bestehen;
+  Pushes folgen expliziter Policy.
+- **Kosten- und Sicherheitskontrollen** — Kostenlimits pro Task,
+  Modell-Fallback-Ketten, aktivitätsbasierte Stall-Erkennung, sauberer STOP und
+  Kostenbremse.
+- **Terminal-first TUI** — Queue, Ledger, Kosten, Provider-Status und Health in
+  einer Ansicht, plus Headless-Modus für Cron und CI.
+- **Neutrale Supervision** — Watchdog mit `--check`, `--fix` und `--loop`,
+  lokaler Health-Endpoint, optionale systemd-User-Units und redigierte Alerts.
+- **Provider-unabhängig** — jeder OpenAI-kompatible Endpoint; Provider- und
+  Modellprofile referenzieren Umgebungsvariablen, nie inline Secrets.
+
+## Loslegen
+
+Linux, WSL2 oder Container mit `bash`, `git`, Python 3.11+ und einem
+OpenAI-kompatiblen Provider-Endpoint.
 
 ### 1. Installieren
 
 <p align="center">
-  <img src="docs/media/quickstart-install.png" alt="Terminal: Autopilot installieren" width="820">
+  <img src="docs/media/quickstart-install.png" alt="Autopilot im Terminal installieren" width="820">
 </p>
 
 ```bash
-git clone <dein-projekt-link> autopilot && cd autopilot && export AUTOPILOT_HOME="$PWD/.autopilot-state" && ./src/install.sh
+git clone <dein-repo-link> autopilot
+cd autopilot
+export AUTOPILOT_HOME="$PWD/.autopilot-state"
+./src/install.sh
 ```
 
-Ein Befehl holt Autopilot und richtet alles ein.
+Der Installer baut `.venv` aus der gehashten Lockdatei und prüft die CLI. Er
+liest und schreibt keine Secrets.
 
-### 2. Schlüssel eintragen
+### 2. Provider konfigurieren
 
 <p align="center">
-  <img src="docs/media/quickstart-provider.png" alt="Terminal: Anbieter-Schlüssel eintragen" width="820">
+  <img src="docs/media/quickstart-provider.png" alt="Provider und Modellprofil konfigurieren" width="820">
 </p>
 
 ```bash
-export PROVIDER_A_KEY="dein-schlüssel"
+export PROVIDER_A_KEY="<dein-api-key>"
 ```
 
-Schreibe deinen Schlüssel (wie ein Passwort für deinen Anbieter) in diese Zeile — er bleibt nur in deinem Terminal.
+Provider- und Modellprofil-Dateien referenzieren Variablennamen wie
+`PROVIDER_A_KEY`. Vollständige Beispiele stehen im
+[Quickstart](docs/PRODUCT_QUICKSTART.md).
 
-### 3. Starten
+### 3. Aufgabenliste schreiben
+
+```yaml
+version: 2
+defaults:
+  repo: <dein-repo>
+  branch: work/autopilot
+  model: provider-a/model-a
+  verify: true
+tasks:
+  - id: t1
+    title: Erste verifizierte Aufgabe
+    prompt: Mach eine kleine, fokussierte Änderung.
+    verify_commands:
+      - "python3 -m unittest discover -s tests"
+```
+
+### 4. Starten
 
 <p align="center">
   <img src="docs/media/quickstart-tui.png" alt="Autopilot im Terminal starten" width="880">
@@ -68,15 +114,22 @@ Schreibe deinen Schlüssel (wie ein Passwort für deinen Anbieter) in diese Zeil
 .venv/bin/autopilot tui --state-dir "$AUTOPILOT_HOME"
 ```
 
-Ein Befehl öffnet Autopilot im Terminal.
+Headless läuft es mit
+`autopilot run --tasks tasks.yaml --state-dir "$AUTOPILOT_HOME"`.
+TUI-Tasten, Supervisionsbefehle und das vollständige Task-Schema stehen im
+[Quickstart](docs/PRODUCT_QUICKSTART.md).
 
-## Mehr wissen?
+## Dokumentation
 
-Für Interessierte → ganze technische Doku:
+- [Quickstart](docs/PRODUCT_QUICKSTART.md) — erster Lauf, Provider- und
+  Profilkonfiguration, Task-Schema, TUI-Tasten.
+- [Betrieb](docs/PRODUCT_OPERATIONS.md) — Supervision, Konfigurationsreferenz,
+  Recovery-Runbook, Upgrade und Deinstallation.
+- [Produktplan](docs/PRODUCT_PLAN.md) — Architektur und Design-Grenzen.
+- [Roadmap](docs/PRODUCT_ROADMAP.md) — Meilensteine und weitere Entwicklung.
+- [Notizen](src/NOTES.md) — Engineering-Notizen.
+- [Changelog](src/CHANGELOG.md) — Release Notes und Versionshistorie.
 
-- [Kurzanleitung](docs/PRODUCT_QUICKSTART.md) (`PRODUCT_QUICKSTART`)
-- [Betrieb](docs/PRODUCT_OPERATIONS.md) (`PRODUCT_OPERATIONS`)
-- [Produktplan](docs/PRODUCT_PLAN.md) (`PRODUCT_PLAN`)
-- [Roadmap](docs/PRODUCT_ROADMAP.md) (`PRODUCT_ROADMAP`)
-- [Notizen](src/NOTES.md) (`NOTES`)
-- [Änderungen](src/CHANGELOG.md) (`CHANGELOG`)
+## Lizenz
+
+Apache-2.0. Siehe [LICENSE](LICENSE).
