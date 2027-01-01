@@ -67,31 +67,34 @@ class ProductDocsTests(unittest.TestCase):
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         for needle in (
             "src/install.sh",
-            "autopilot run",
             "autopilot tui",
-            "autopilot-watchdog.sh",
-            "systemd",
-            "cron",
-            "bin/autopilot-check",
             "AUTOPILOT_HOME",
-            "AUTOPILOT_PROVIDERS_CONFIG",
-            "AUTOPILOT_MODEL_PROFILES",
-            "<your-repo>",
-            "env-only",
             "docs/PRODUCT_PLAN.md",
             "docs/PRODUCT_ROADMAP.md",
             "docs/PRODUCT_OPERATIONS.md",
             "docs/PRODUCT_QUICKSTART.md",
-            "src/RELEASE_READINESS.md",
+            "src/NOTES.md",
             "src/CHANGELOG.md",
-            "v0.1",
-            "v0.2",
+            "docs/media/",
         ):
             self.assertIn(needle, readme)
         quickstart = (
             REPO_ROOT / "docs" / "PRODUCT_QUICKSTART.md"
         ).read_text(encoding="utf-8")
-        for needle in ("tasks.yaml", "verify_commands", "stop_after", "tui"):
+        for needle in (
+            "tasks.yaml",
+            "verify_commands",
+            "stop_after",
+            "tui",
+            "autopilot run",
+            "src/install.sh",
+            "AUTOPILOT_PROVIDERS_CONFIG",
+            "AUTOPILOT_MODEL_PROFILES",
+            "<your-repo>",
+            "env-only",
+            "bin/autopilot-check",
+            "systemd",
+        ):
             self.assertIn(needle, quickstart)
         operations = (
             REPO_ROOT / "docs" / "PRODUCT_OPERATIONS.md"
@@ -105,6 +108,11 @@ class ProductDocsTests(unittest.TestCase):
             "Recovery runbook",
             "Alerting",
             "Backup, upgrade, and uninstall",
+            "autopilot-watchdog.sh",
+            "autopilot run",
+            "autopilot tui",
+            "AUTOPILOT_HOME",
+            "bin/autopilot-check",
         ):
             self.assertIn(needle, operations)
 
