@@ -1,44 +1,76 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
-# Autopilot
+
+<p align="center">
+  <img src="docs/media/banner.png" alt="Autopilot — self-hosted coding-agent orchestration" width="860">
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-e8a33d?style=flat-square&labelColor=2f333a" alt="License: Apache-2.0"></a>
+  <a href=".github/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/EternalPainModding/autopilot/ci.yml?branch=main&style=flat-square&label=CI&labelColor=2f333a" alt="CI status"></a>
+  <img src="https://img.shields.io/badge/Python-3.11%2B-7fb4b8?style=flat-square&labelColor=2f333a" alt="Python 3.11+">
+  <img src="https://img.shields.io/badge/Self--hosted-BYOK-e8a33d?style=flat-square&labelColor=2f333a" alt="Self-hosted, BYOK">
+</p>
+
+<p align="center">
+  <strong>Give it a repository and a task list. It runs your agent, verifies the work, commits only what passes, and moves on.</strong>
+</p>
+
+<p align="center">
+  <img src="docs/media/tui-queue.png" alt="Autopilot terminal operator view — Batch/Queue" width="780">
+</p>
+<p align="center">
+  <sub>The terminal operator view (TUI): live queue, ledger, cost, provider status, and health — one keypress apart.</sub>
+</p>
 
 Autopilot is a self-hosted, provider-agnostic orchestration tool for coding
-agents. Give it a repository and a task list; it runs your agent harness, runs
-your verification commands, commits only verified work, pushes only when your
-policy allows it, and moves on to the next task.
-
-**Yours by design:** your repository, keys, endpoint, runtime, and stop button
-stay yours. There is no cloud account, no hosted control plane, and no
-telemetry. Secrets are **env-only** and never stored in config, state, or logs.
+agents. **Yours by design:** your repository, keys, endpoint, runtime, and stop
+button stay yours — no cloud account, no hosted control plane, no telemetry.
+Secrets are **env-only** and never stored in config, state, ledger, logs, or
+docs.
 
 > **Lineage:** Autopilot began as a private tool (v0.1) that proved the approach
 > in daily use. v0.2 is the clean, self-hosted, community-ready rewrite.
 
-## Core features at a glance
+## Core features
 
-- **Batch mode** over `tasks.yaml` v2: ordering, dependencies, bounded retries,
-  and an optional `stop_after` boundary.
-- **Endless mode**: supervised rounds with theme rotation, persistent memory,
-  pre-start snapshots, and a consecutive-failure limit.
-- **Safe by default**: verification gates before commit, policy-gated commit and
-  push, hard per-task cost caps, model fallback chains, and activity-window
-  stall detection.
-- **Crash-tolerant state**: atomic `state.json`, append-only `ledger.jsonl`,
-  quarantine/rebuild, and a policy-mediated STOP sentinel plus cost brake.
-- **Terminal-first operator view (TUI)** with five switchable panels, plus
-  headless/CI mode with deterministic exit codes.
-- **Neutral supervision**: watchdog (`--check`, `--fix`, `--loop`), optional
-  systemd user units, cron mode, local health endpoint, and deduplicated,
-  redacted alerts.
+| | |
+|:--|:--|
+| **Batch & endless runs** | `tasks.yaml` v2 with ordering, dependencies, bounded retries, and `stop_after`; endless rounds with theme rotation, persistent memory, pre-start snapshots, and a consecutive-failure limit. |
+| **Safe by default** | Verification gates before commit, policy-gated commit and push, hard per-task cost caps, model fallback chains, and activity-window stall detection. |
+| **Crash-tolerant state** | Atomic `state.json`, append-only `ledger.jsonl`, quarantine/rebuild, policy-mediated STOP sentinel, and cost brake. |
+| **Terminal-first TUI** | Five switchable panels plus headless/CI mode with deterministic exit codes. |
+| **Neutral supervision** | PID-safe watchdog (`--check`, `--fix`, `--loop`), optional systemd user units, cron mode, local health endpoint, and deduplicated, redacted alerts. |
+| **Provider-agnostic BYOK** | Any OpenAI-compatible endpoint; provider registry and model profiles name env vars, never inline secrets. |
 
-## Requirements
+## Verification, commits & cost guards
 
-- Linux (or WSL2/containers) with `bash`, `git`, and Python **3.11+**.
-- A provider endpoint and your own API key in the environment (or a local
-  OpenAI-compatible server with no key), plus the configured harness binary
-  (OpenCode is the default).
-- Runtime dependencies are pinned with hashes in `src/requirements.lock`.
+Every task passes your verification commands before anything is committed.
+Commits and pushes follow explicit policy, per-task cost caps block overruns,
+fallback chains cover transient provider failures, and stalls are detected by
+activity windows rather than wall-clock limits.
+
+| Live ledger | Run & cost |
+|:--:|:--:|
+| <img src="docs/media/tui-ledger.png" alt="Live Ledger view showing verification and cost events" width="430"> | <img src="docs/media/tui-cost.png" alt="Run & Cost view showing per-task cost" width="430"> |
+| <sub>Redacted, append-only event stream</sub> | <sub>Per-task reported/estimated cost and shares</sub> |
+
+## Supervision & health
+
+A neutral watchdog checks health, repairs only when needed, and respects STOP.
+It is PID-safe, refuses duplicate leaders, cleans up orphan process groups,
+requeues stale leases, and bounds restart failures. The local health endpoint
+binds loopback (`127.0.0.1:18765`) by default and remains overridable.
+
+| Status & health | Provider status |
+|:--:|:--:|
+| <img src="docs/media/tui-status.png" alt="Status view with health, stall, and alert details" width="430"> | <img src="docs/media/tui-providers.png" alt="Provider Status view with provider and model profile" width="430"> |
+| <sub>Health, stall, alerts, and endpoint at a glance</sub> | <sub>Providers and model profiles (env-only keys)</sub> |
 
 ## Quickstart
+
+Requirements: Linux (or WSL2/containers) with `bash`, `git`, Python **3.11+**,
+and an OpenAI-compatible provider endpoint (or a local server with no key).
+Runtime dependencies are pinned with hashes in `src/requirements.lock`.
 
 ```bash
 git clone <your-repo-url> autopilot
@@ -47,10 +79,6 @@ export AUTOPILOT_HOME="$PWD/.autopilot-state"
 ./src/install.sh --dry-run        # preview, no changes
 ./src/install.sh                  # creates .venv, installs from hashed lock
 ```
-
-`src/install.sh` never reads or writes secrets. It creates `.venv`, installs
-the pinned dependencies and the editable package, creates
-`$AUTOPILOT_HOME/logs`, and verifies the CLI.
 
 ### 1. Configure your provider (BYOK, env-only)
 
@@ -122,9 +150,6 @@ bin/autopilot-watchdog.sh --loop 300 --state-dir "$AUTOPILOT_HOME" --tasks tasks
 autopilot health --state-dir "$AUTOPILOT_HOME" --json
 autopilot health --state-dir "$AUTOPILOT_HOME" --serve
 ```
-
-The watchdog is PID-safe, refuses duplicate leaders, cleans up orphan process
-groups, requeues stale leases, honors STOP, and bounds restart failures.
 
 ## Verify your install
 
