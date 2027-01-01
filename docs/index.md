@@ -38,10 +38,10 @@ Bring your own key (BYOK).
 <p align="center"><sub><b>1 &mdash; run it</b>: give it a repository and a task list.</sub></p>
 
 <p align="center">
-  <img src="media/demo-step2-result.png" alt="Terminal: the result — the verified task was committed, the failing task was not" width="820">
+  <img src="media/demo-step2-result.png" alt="Terminal: after the run — the verified task is a commit on the task branch" width="820">
 </p>
-<p align="center"><sub><b>2 &mdash; the result</b>: only verified work is committed;
-the failing task is left alone (run exits 1).</sub></p>
+<p align="center"><sub><b>2 &mdash; verified and committed</b>: the task passes its verify gate
+and lands as a commit on the task branch.</sub></p>
 
 ## Start here
 
