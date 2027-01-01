@@ -176,6 +176,33 @@ class WorkspaceFingerprintTests(unittest.TestCase):
                 workspace_fingerprint(root, exclude_paths=[root / "a"]), before
             )
 
+    def test_excludes_single_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "keep.txt").write_text("keep", encoding="utf-8")
+            (root / "state.json").write_text("{}", encoding="utf-8")
+            before = workspace_fingerprint(
+                root, exclude_paths=[root / "state.json"]
+            )
+            (root / "state.json").write_text(
+                '{"current_task": "x"}', encoding="utf-8"
+            )
+            self.assertEqual(
+                workspace_fingerprint(root, exclude_paths=[root / "state.json"]),
+                before,
+            )
+            # Relative paths resolve against the workspace root as well.
+            before_relative = workspace_fingerprint(
+                root, exclude_paths=["state.json"]
+            )
+            (root / "state.json").write_text("changed", encoding="utf-8")
+            self.assertEqual(
+                workspace_fingerprint(root, exclude_paths=["state.json"]),
+                before_relative,
+            )
+            # Negative control: without the exclusion the change is visible.
+            self.assertNotEqual(workspace_fingerprint(root), before_relative)
+
     def test_relative_paths_and_nested_excludes(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -183,6 +183,13 @@ def workspace_fingerprint(
         dirs[:] = sorted(kept)
         for name in sorted(files):
             path = current_path / name
+            if excludes and any(
+                _is_within(path, excluded) for excluded in excludes
+            ):
+                # Directory pruning above handles subtrees; also honor
+                # exclusions that are single files (e.g. a lockfile or a
+                # state file kept next to the workspace content).
+                continue
             try:
                 stat = path.stat()
             except OSError:
