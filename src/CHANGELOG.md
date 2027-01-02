@@ -11,6 +11,15 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
 
 ### Fixed
 
+- **Programmatic endless stall policies get the same fail-closed validation as YAML:**
+  `resolve_round_spec` resolved repo-entry and endless-level
+  `stall_policy`/`stall_action` with a truthiness chain, so a programmatic
+  `EndlessConfig` could bypass load-time validation. A blank policy reached the
+  round spec raw and was later replaced by `parse_stall_policy`'s
+  `stop_process_group` default instead of falling through, and `0`/`False`
+  silently dropped to the endless/defaults tier. Resolution now treats
+  `None`/blank as unset and falls back repo > endless > defaults, while
+  numbers, booleans, containers, and unknown names raise `ConfigError`.
 - **Endless `models` rotation and endless `fallback_model` now honored:**
   previously `resolve_round_spec` read the endless-level `models` with
   `str()` coercion (a number entry became a bogus model id, while a mapping

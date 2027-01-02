@@ -168,7 +168,11 @@ Key fields:
   `retries`, `verify_timeout_seconds`, and `fallback_model` per round.
   These settings and the endless-level overrides resolve repo entry > endless
   level > defaults for every endless round, and malformed values are
-  configuration errors (exit `2` before any paid attempt). A per-round model
+  configuration errors (exit `2` before any paid attempt). Programmatic
+  `EndlessConfig` values are revalidated when each round resolves, including
+  repo-level `stall_policy`/`stall_action`: `None`/blank means unset and falls
+  through, while non-strings and unknown names are configuration errors (the
+  same rule as YAML). A per-round model
   is the theme model (when the theme defines one), else the repo `model`,
   else the endless `models` entry for that round, else the endless `model`.
   `models` accepts a string (single model) or a list of non-empty strings;
