@@ -37,6 +37,25 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
   of non-empty strings; empty/null unset) and endless `fallback_model`
   (non-empty string; null unset), and `resolve_round_spec` revalidates both
   for programmatic configs; malformed values exit `2` before any paid round.
+### TUI
+
+- **Free-form text is terminal-safe and layout-stable:** queue, ledger,
+  status, cost and provider views now strip ANSI/OSC/control sequences
+  (including clipboard writes and screen clears), expand tabs to spaces on
+  terminal tab stops, and flatten embedded newlines before a value can reach a
+  table or the screen. Table cells and header lines are sanitized before
+  measurement/wrapping, so a title, error or ledger reason can no longer split
+  a row, and ASCII mode translates decorations before layout rather than after
+  (fixes narrow-width overflow from `…`/`─` expansion). Cost headers and shares
+  now show non-finite or huge totals (`inf`, `-inf`, `nan`, `—`) instead of
+  falsely masking them as `0.0000` or `nan%`.
+- **Header banners stay intact:** banner lines are sanitized and wrapped
+  individually, so a multi-line banner is not re-flowed as one paragraph, and
+  last-error summaries add a human-readable label without duplicating text that
+  is already present.
+
+Covered by `src/tests/test_bughunt_r26_tuilayout.py` (6 regression tests).
+
 - **Endless-level model/harness and repo paths fail closed:** previously
   an endless-level `model: {bad: shape}` or `harness: [x]` was silently
   `str()`-ified into a bogus model/harness id, a repo entry with a numeric,
