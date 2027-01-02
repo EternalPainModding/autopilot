@@ -46,6 +46,14 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
   now says `retry refused: task <id> not found in state` when the id is
   absent, instead of the misleading generic "no blocked or failed tasks to
   requeue". A known-but-not-requeueable task keeps its state-specific refusal.
+- **Verification no longer borrows the stall timeout:** the verify gate derived
+  its budget from `stall_seconds`, so a small stall window killed legitimate
+  slow verifications at ~1s and `stall_seconds: 0` left verification running
+  with no bound at all. Verification now uses its own per-command budget
+  (`verify_timeout_seconds` on the task or the registry default, default 3600,
+  required positive when set; endless repo entries can override it). Empty
+  `verify_commands` still fails closed with `verify_commands_missing`, and the
+  stall window remains purely an activity window for the harness.
 - **Watchdog rebuilds quarantined state from the ledger:** when `state.json`
   is corrupt but `ledger.jsonl` has task history, `watchdog --fix` now rebuilds
   the task queue and saves it (marked as recovered) instead of writing an
@@ -59,9 +67,13 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
   phantom commit case, staged-rename commits (task renames, untouched
   pre-existing renames, edited pre-existing destinations), watchdog
   rebuilding a quarantined state from the ledger, read-only projections
-  showing tasks stored as a mapping, and targeted `retry` of an
+  showing tasks stored as a mapping, targeted `retry` of an
   unknown id (clear refusal, no state/ledger mutation) plus a known `done`
-  task's state-specific refusal.
+  task's state-specific refusal, slow verification surviving a small
+  non-zero stall window and with stall disabled, a small configured verify
+  budget bounding `stall_seconds: 0`, empty-commands verification still
+  failing closed, and `verify_timeout_seconds` defaults/overrides plus
+  rejection of non-positive values and endless round-spec propagation.
 
 ## [0.2.1] — 2027-01-01
 

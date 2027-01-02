@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping
 
 from .errors import ConfigError
-from .models import Task
+from .models import DEFAULT_VERIFY_TIMEOUT_SECONDS, Task
 
 TASK_FIELDS = frozenset(
     {
@@ -37,6 +37,7 @@ TASK_FIELDS = frozenset(
         "stall_policy",
         "stall_windows",
         "lease_seconds",
+        "verify_timeout_seconds",
     }
 )
 
@@ -88,6 +89,7 @@ DEFAULT_FIELDS = frozenset(
         "stall_windows",
         "lease_seconds",
         "lease_ttl_seconds",
+        "verify_timeout_seconds",
     }
 )
 
@@ -102,6 +104,7 @@ class RegistryDefaults:
     stall_seconds: float = 3600.0
     stall_policy: str | None = None
     stall_windows: int | None = None
+    verify_timeout_seconds: float = DEFAULT_VERIFY_TIMEOUT_SECONDS
     lease_seconds: float = 3600.0
     repo: str | None = None
     branch: str | None = None
@@ -119,6 +122,7 @@ class RegistryDefaults:
             "stall_seconds": self.stall_seconds,
             "stall_policy": self.stall_policy,
             "stall_windows": self.stall_windows,
+            "verify_timeout_seconds": self.verify_timeout_seconds,
             "lease_seconds": self.lease_seconds,
             "repo": self.repo,
             "branch": self.branch,
@@ -232,6 +236,27 @@ def _as_float(
     return number
 
 
+def _positive_float_or_default(
+    raw: Any,
+    field_name: str,
+    *,
+    task_id: str,
+    default: float,
+) -> float:
+    """Parse a finite budget that must be positive when explicitly set.
+
+    ``None`` (absent or an explicit null) means "use the default". Verification
+    never gets an unbounded budget: a non-positive value is a configuration
+    error rather than an instruction to wait forever.
+    """
+    if raw is None:
+        return default
+    value = _as_float(raw, field_name, task_id=task_id, minimum=0.0)
+    if value <= 0:
+        raise ConfigError(f"task {task_id}: {field_name} must be > 0")
+    return value
+
+
 def _as_bool(value: Any, field_name: str) -> bool:
     if isinstance(value, bool):
         return value
@@ -308,6 +333,12 @@ def _parse_defaults(raw: Any) -> RegistryDefaults:
     stall_windows = _as_optional_int(
         raw.get("stall_windows"), "defaults: stall_windows", minimum=1
     )
+    verify_timeout_seconds = _positive_float_or_default(
+        raw.get("verify_timeout_seconds"),
+        "verify_timeout_seconds",
+        task_id="defaults",
+        default=DEFAULT_VERIFY_TIMEOUT_SECONDS,
+    )
     return RegistryDefaults(
         retries=retries,
         verify=_coerce_verify(raw.get("verify", True)),
@@ -319,6 +350,7 @@ def _parse_defaults(raw: Any) -> RegistryDefaults:
         ),
         stall_policy=stall_policy,
         stall_windows=stall_windows,
+        verify_timeout_seconds=verify_timeout_seconds,
         lease_seconds=_as_float(
             lease_raw, "lease_seconds", task_id="defaults", minimum=0.0
         ),
@@ -355,6 +387,7 @@ def _parse_task(
         "stall_seconds": defaults.stall_seconds,
         "stall_policy": defaults.stall_policy,
         "stall_windows": defaults.stall_windows,
+        "verify_timeout_seconds": defaults.verify_timeout_seconds,
         "lease_seconds": defaults.lease_seconds,
     }
     merged.update({str(k): v for k, v in entry.items() if k != "state"})
@@ -438,6 +471,12 @@ def _parse_task(
             merged.get("stall_windows"),
             f"task {task_id}: stall_windows",
             minimum=1,
+        ),
+        verify_timeout_seconds=_positive_float_or_default(
+            merged.get("verify_timeout_seconds"),
+            "verify_timeout_seconds",
+            task_id=task_id,
+            default=defaults.verify_timeout_seconds,
         ),
         lease_seconds=_as_float(
             merged.get("lease_seconds", 3600.0),

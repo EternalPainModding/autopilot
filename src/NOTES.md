@@ -306,11 +306,15 @@ imported or copied.
 
 ## Stall detection
 
-- `stall_seconds` is an activity-window length, not a total task runtime limit.
-  No default maximum runtime exists; active tasks may run indefinitely as long
-  as CPU, output/events, or workspace fingerprints show activity across
-  windows. `stall_windows` (default 1) is the number of consecutive empty
-  windows required to flag a stall. `stall_seconds <= 0` disables detection.
+- `stall_seconds` is an activity-window length, not a total task runtime
+  limit; there is no default maximum runtime for stalled tasks. Active tasks
+  may run indefinitely as long as CPU, output/events, or workspace
+  fingerprints show activity across windows. Verification has its own,
+  independent per-command budget (`verify_timeout_seconds`, default 3600;
+  positive when set), so a small stall window never kills a legitimate slow
+  verification and `stall_seconds: 0` leaves verification bounded.
+  `stall_windows` (default 1) is the number of consecutive empty windows
+  required to flag a stall. `stall_seconds <= 0` disables detection.
 - Activity sources: process-group CPU time from `/proc` (`utime+stime` summed
   across the group), harness output/event counters, and a deterministic
   workspace fingerprint (path/size/mtime digest, skipping `.git` and caches).

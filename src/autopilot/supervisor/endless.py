@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from autopilot.core.errors import ConfigError
 from autopilot.core.ledger import redact_text
 from autopilot.core.models import Task
 from autopilot.core.registry import EndlessConfig, RegistryDefaults
@@ -174,6 +175,7 @@ class EndlessRoundSpec:
     stall_seconds: float | None
     stall_policy: str | None
     stall_windows: int | None
+    verify_timeout_seconds: float | None = None
     fallback_model: str | None = None
 
     def to_task(self) -> Task:
@@ -193,6 +195,7 @@ class EndlessRoundSpec:
             stall_seconds=self.stall_seconds,
             stall_policy=self.stall_policy,
             stall_windows=self.stall_windows,
+            verify_timeout_seconds=self.verify_timeout_seconds,
             extra={
                 "endless_round": self.round_number,
                 "endless_theme": self.theme_slug,
@@ -340,6 +343,21 @@ def resolve_round_spec(
         stall_windows_int = int(stall_windows) if stall_windows is not None else None
     except (TypeError, ValueError, OverflowError):
         stall_windows_int = None
+    verify_timeout = repo_entry.get(
+        "verify_timeout_seconds", defaults.verify_timeout_seconds
+    )
+    try:
+        verify_timeout_seconds = (
+            float(verify_timeout) if verify_timeout is not None else None
+        )
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ConfigError(
+            "endless repo entry verify_timeout_seconds must be a number"
+        ) from exc
+    if verify_timeout_seconds is not None and not verify_timeout_seconds > 0:
+        raise ConfigError(
+            "endless repo entry verify_timeout_seconds must be > 0"
+        )
     memory_path = memory_path_for(state_dir)
     memory_tail = read_memory_tail(state_dir)
     base_prompt = repo_entry.get("prompt")
@@ -377,6 +395,7 @@ def resolve_round_spec(
         stall_seconds=stall_seconds_float,
         stall_policy=str(stall_policy) if stall_policy else None,
         stall_windows=stall_windows_int,
+        verify_timeout_seconds=verify_timeout_seconds,
         fallback_model=str(fallback) if fallback else None,
     )
 

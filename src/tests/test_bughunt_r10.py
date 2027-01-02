@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -21,7 +22,11 @@ from autopilot.cli.headless_summary import summarize_state_dir
 from autopilot.cli.registry import load_registry, parse_registry
 from autopilot.core.errors import ConfigError, PolicyError
 from autopilot.core.ledger import Ledger, cost_summary
-from autopilot.core.models import Task, TaskState
+from autopilot.core.models import (
+    DEFAULT_VERIFY_TIMEOUT_SECONDS,
+    Task,
+    TaskState,
+)
 from autopilot.core.policy import Policy
 from autopilot.core.queue import Queue
 from autopilot.core.registry import parse_registry_mapping
@@ -49,6 +54,7 @@ from autopilot.supervision.config import (
 )
 from autopilot.supervision.watchdog import WatchdogHooks
 from autopilot.supervisor import RunOutcome, Supervisor
+from autopilot.supervisor.runner import _verify_budget_seconds
 from autopilot.supervisor.commit import commit_verified_work
 from autopilot.supervisor.endless import resolve_round_spec
 from autopilot.tui import View, item_count, load_projection, render_detail, render_view
@@ -422,6 +428,98 @@ class SupervisionBughuntTests(unittest.TestCase):
             self.assertEqual(report.outcome, RunOutcome.COMPLETED)
             self.assertEqual(queue.get("t1").state, TaskState.DONE)
 
+    def test_supervisor_slow_verify_survives_small_stall_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            task = Task(
+                id="t1",
+                model="provider-a/model-a",
+                commit_required=False,
+                stall_seconds=1.0,
+                verify_commands=("sleep 3",),
+            )
+            supervisor, queue, _store, _ledger = _make_supervisor(
+                Path(tmp),
+                [task],
+                factory=lambda _task: OpenCodeHarness(auto_complete=True),
+            )
+            started = time.monotonic()
+            report = supervisor.run()
+            elapsed = time.monotonic() - started
+            self.assertEqual(report.outcome, RunOutcome.COMPLETED)
+            self.assertEqual(queue.get("t1").state, TaskState.DONE)
+            self.assertGreaterEqual(elapsed, 2.5)
+
+    def test_supervisor_verify_budget_is_bounded_ver_stall_disabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            task = Task(
+                id="t1",
+                model="provider-a/model-a",
+                commit_required=False,
+                stall_seconds=0.0,
+                verify_timeout_seconds=1.0,
+                verify_commands=("sleep 6",),
+            )
+            supervisor, queue, _store, _ledger = _make_supervisor(
+                Path(tmp),
+                [task],
+                factory=lambda _task: OpenCodeHarness(auto_complete=True),
+            )
+            started = time.monotonic()
+            report = supervisor.run()
+            elapsed = time.monotonic() - started
+            self.assertEqual(report.outcome, RunOutcome.PARTIAL_FAILURE)
+            self.assertEqual(queue.get("t1").state, TaskState.FAILED)
+            self.assertIn("verify_timeout", queue.get("t1").last_error or "")
+            self.assertLess(elapsed, 4.0)
+
+    def test_supervisor_empty_verify_still_fails_closed_with_small_stall_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            task = Task(
+                id="t1",
+                model="provider-a/model-a",
+                commit_required=False,
+                stall_seconds=1.0,
+                verify=True,
+                verify_commands=(),
+            )
+            supervisor, queue, _store, _ledger = _make_supervisor(
+                Path(tmp),
+                [task],
+                factory=lambda _task: OpenCodeHarness(auto_complete=True),
+            )
+            report = supervisor.run()
+            self.assertEqual(report.outcome, RunOutcome.PARTIAL_FAILURE)
+            self.assertEqual(queue.get("t1").state, TaskState.FAILED)
+            self.assertIn(
+                "verify_commands_missing",
+                queue.get("t1").last_error or "",
+            )
+
+    def test_verify_budget_helper_falls_back_for_invalid_values(self):
+        task = Task(id="t1")
+        self.assertEqual(
+            _verify_budget_seconds(task, None),
+            DEFAULT_VERIFY_TIMEOUT_SECONDS,
+        )
+        task.verify_timeout_seconds = 0
+        self.assertEqual(
+            _verify_budget_seconds(task, None),
+            DEFAULT_VERIFY_TIMEOUT_SECONDS,
+        )
+        task.verify_timeout_seconds = float("nan")
+        self.assertEqual(
+            _verify_budget_seconds(task, None),
+            DEFAULT_VERIFY_TIMEOUT_SECONDS,
+        )
+        task.verify_timeout_seconds = 7.5
+        self.assertEqual(_verify_budget_seconds(task, None), 7.5)
+
+        class _Defaults:
+            verify_timeout_seconds = 90
+
+        task.verify_timeout_seconds = None
+        self.assertEqual(_verify_budget_seconds(task, _Defaults()), 90.0)
+
     def test_endless_zero_max_tasks_budget_does_not_run_rounds(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -616,6 +714,87 @@ class SupervisionBughuntTests(unittest.TestCase):
             )
         self.assertEqual(spec.retries, 2)
         self.assertEqual(spec.verify_commands, ("echo hi",))
+
+    def test_registry_verify_timeout_seconds_defaults_and_task_override(self):
+        registry = parse_registry_mapping(
+            {
+                "version": 2,
+                "defaults": {
+                    "repo": ".",
+                    "verify_timeout_seconds": 25,
+                },
+                "tasks": [
+                    {
+                        "id": "t1",
+                        "verify_commands": ["true"],
+                        "verify_timeout_seconds": 3,
+                    },
+                    {"id": "t2", "verify_commands": ["true"]},
+                ],
+            }
+        )
+        self.assertEqual(registry.defaults.verify_timeout_seconds, 25.0)
+        self.assertEqual(registry.tasks[0].verify_timeout_seconds, 3.0)
+        self.assertEqual(registry.tasks[1].verify_timeout_seconds, 25.0)
+
+    def test_registry_rejects_nonpositive_verify_timeout_seconds(self):
+        with self.assertRaises(ConfigError):
+            parse_registry_mapping(
+                {
+                    "version": 2,
+                    "tasks": [
+                        {
+                            "id": "t1",
+                            "verify_commands": ["true"],
+                            "verify_timeout_seconds": 0,
+                        }
+                    ],
+                }
+            )
+
+    def test_endless_round_spec_carries_verify_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            registry = parse_registry_mapping(
+                {
+                    "version": 2,
+                    "defaults": {
+                        "repo": ".",
+                        "verify_timeout_seconds": 30,
+                    },
+                    "tasks": [],
+                    "endless": {
+                        "enabled": True,
+                        "model": "provider-a/model-a",
+                        "repos": [
+                            {
+                                "repo": ".",
+                                "verify_commands": ["true"],
+                            },
+                            {
+                                "repo": ".",
+                                "verify_commands": ["true"],
+                                "verify_timeout_seconds": 12,
+                            },
+                        ],
+                        "max_rounds": 2,
+                    },
+                }
+            )
+            first = resolve_round_spec(
+                registry.endless,
+                round_number=1,
+                state_dir=Path(tmp),
+                defaults=registry.defaults,
+            )
+            second = resolve_round_spec(
+                registry.endless,
+                round_number=2,
+                state_dir=Path(tmp),
+                defaults=registry.defaults,
+            )
+        self.assertEqual(first.verify_timeout_seconds, 30.0)
+        self.assertEqual(second.verify_timeout_seconds, 12.0)
+        self.assertEqual(first.to_task().verify_timeout_seconds, 30.0)
 
     def test_cli_controls_stop_works_with_invalid_cost_env(self):
         with tempfile.TemporaryDirectory() as tmp:

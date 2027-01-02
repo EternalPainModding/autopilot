@@ -149,6 +149,10 @@ Key fields:
 - `stall_seconds` — activity-window length (not a total runtime limit; `0`
   disables detection), with `stall_policy` (`stop_process_group`, `wait`,
   `checkpoint_request`, `end_run`) and `stall_windows`.
+- `verify_timeout_seconds` — per-command verification budget (default 3600).
+  It is independent of `stall_seconds`: a small stall window must not kill a
+  legitimate slow verification, and `stall_seconds: 0` disables only stall
+  detection, never the verification bound. When set it must be positive.
 - `lease_seconds` — lease expiry for crash/stale-lease recovery.
 - `endless` — optional block with `enabled`, `model`, `repos`,
   `max_consecutive_failures`, `sleep_seconds`, `themes`,
