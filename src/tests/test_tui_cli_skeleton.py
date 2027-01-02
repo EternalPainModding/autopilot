@@ -121,7 +121,10 @@ class TuiProjectionTests(unittest.TestCase):
             state_path.write_text("{broken", encoding="utf-8")
             projection = load_projection(state_dir)
             self.assertEqual(projection.tasks, [])
-            self.assertEqual(projection.status, "idle")
+            self.assertEqual(projection.status, "degraded")
+            self.assertEqual(projection.health["status"], "degraded")
+            self.assertFalse(projection.health["ready"])
+            self.assertIn("state_unreadable", projection.health["issues"])
             self.assertTrue(state_path.exists())
             self.assertEqual(state_path.read_text(encoding="utf-8"), "{broken")
 

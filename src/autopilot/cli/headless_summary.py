@@ -19,6 +19,7 @@ from autopilot.core.state import (
     health_snapshot,
     resolved_status,
     stall_status,
+    state_read_error,
     task_entries,
 )
 
@@ -55,6 +56,7 @@ def summarize_state_dir(state_dir: Path) -> dict[str, Any]:
     state_dir = Path(state_dir)
     store = StateStore(state_dir)
     state = store.read_state()
+    state_error = state_read_error(state_dir)
     events = [scrub(event) for event in Ledger(store.ledger_path).read_all()]
     raw_tasks = task_entries(state)
     tasks = [scrub(t) for t in raw_tasks if isinstance(t, dict)]
@@ -101,9 +103,19 @@ def summarize_state_dir(state_dir: Path) -> dict[str, Any]:
     if stop_requested and not stop_reason:
         stop_reason = store.stop_reason() or "stop requested"
     raw_status = str(state.get("status") or "")
-    status = resolved_status(state, stop_requested=stop_requested)
+    status = (
+        "degraded"
+        if state_error
+        else resolved_status(state, stop_requested=stop_requested)
+    )
     stall = stall_status(state, events)
-    health = health_snapshot(state, events, stop_requested=stop_requested)
+    health = health_snapshot(
+        state,
+        events,
+        stop_requested=stop_requested,
+        degraded=bool(state_error),
+        issues=("state_unreadable",) if state_error else (),
+    )
     cost = cost_summary(events)
     return {
         "repo": str(state.get("repo") or "<your-repo>"),

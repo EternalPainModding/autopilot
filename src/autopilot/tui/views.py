@@ -27,6 +27,7 @@ from autopilot.core.state import (
     health_snapshot,
     resolved_status,
     stall_status,
+    state_read_error,
     task_entries,
 )
 from .config import load_tui_config
@@ -837,22 +838,7 @@ def _load_alerts(
 
 def _state_file_error(state_dir: Path) -> str:
     """Read-only corrupt-state detection for a clear TUI error state."""
-    path = Path(state_dir) / "state.json"
-    if not path.exists():
-        return ""
-    try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, RecursionError):
-        return (
-            "state.json is corrupt or unreadable — repair the file or "
-            "rebuild from the ledger with 'autopilot run --rebuild-state'"
-        )
-    if not isinstance(parsed, dict):
-        return (
-            "state.json is not a JSON object — repair the file or "
-            "rebuild from the ledger with 'autopilot run --rebuild-state'"
-        )
-    return ""
+    return state_read_error(state_dir)
 
 
 def load_projection(
@@ -899,10 +885,18 @@ def load_projection(
         stop_reason = "stop requested"
     raw_status = str(state.get("status") or "")
     running = bool(state.get("running"))
-    status = resolved_status(state, stop_requested=stop_requested)
+    status = (
+        "degraded"
+        if state_error
+        else resolved_status(state, stop_requested=stop_requested)
+    )
     stall = stall_status(state, events)
     health = health_snapshot(
-        state, events, stop_requested=stop_requested
+        state,
+        events,
+        stop_requested=stop_requested,
+        degraded=bool(state_error),
+        issues=("state_unreadable",) if state_error else (),
     )
     alerts = _load_alerts(state_dir, tui_config["alerts"]["log_file"])
     supervision = {

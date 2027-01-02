@@ -170,6 +170,33 @@ def task_entries(state: Mapping[str, Any] | None) -> list[Any]:
     return []
 
 
+def state_read_error(state_dir: Path) -> str:
+    """Return an actionable error when ``state.json`` is unreadable/invalid.
+
+    Read-only projection helper: never quarantines or rewrites the state
+    file. A missing file or a valid JSON object returns ``""``; anything
+    else (parse errors, non-object JSON, OS errors) returns a message that
+    names the repair command. Callers use this to degrade health instead of
+    reporting a healthy idle run for corrupt state.
+    """
+    path = Path(state_dir) / "state.json"
+    if not path.exists():
+        return ""
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return (
+            "state.json is corrupt or unreadable — repair the file or "
+            "rebuild from the ledger with 'autopilot run --rebuild-state'"
+        )
+    if not isinstance(parsed, dict):
+        return (
+            "state.json is not a JSON object — repair the file or "
+            "rebuild from the ledger with 'autopilot run --rebuild-state'"
+        )
+    return ""
+
+
 def sanitize_state(
     state: Mapping[str, Any] | None,
     *,
@@ -586,6 +613,17 @@ def health_snapshot(
             f"task active: {active_task}"
             if active_task
             else "run active between tasks or endless rounds"
+        )
+    elif str(state.get("status") or "") in {"stalled", "cost_stopped"}:
+        # A run explicitly ended by a stall or cost brake is not a healthy
+        # idle. An active task wins above, and STOP wins earlier, so this
+        # only covers terminal run-end states with no live work.
+        found.append("terminal_run_status")
+        status = "degraded"
+        ready = False
+        detail = (
+            f"run ended with status {state.get('status')}; "
+            "inspect the task queue"
         )
     else:
         status = "idle"
