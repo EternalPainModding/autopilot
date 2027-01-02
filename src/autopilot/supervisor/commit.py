@@ -10,6 +10,7 @@ provider/harness implementations or legacy code.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import signal
 import subprocess
@@ -451,6 +452,38 @@ def _dirty_fingerprints(workspace: Path) -> dict[str, str]:
 
 
 _INDEX_SNAPSHOT_KEY = "\x00index"
+_CONTENT_SNAPSHOT_KEY = "\x00contents"
+
+
+def _worktree_signature(workspace: Path, path: str) -> str:
+    """Content and mode identity of a path as it exists in the worktree.
+
+    Commit attribution compares this status-independent signature so a
+    pre-existing untracked or dirty file that is only staged during a task
+    (for example by a harness running ``git add -A``) is not mistaken for
+    task-owned work. Missing paths compare as ``missing``, which lets the
+    deletion/ghost logic below still apply.
+    """
+    target = workspace / path
+    try:
+        if target.is_symlink():
+            return "link:" + os.readlink(target)
+        if target.is_file():
+            digest = hashlib.sha256()
+            with target.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(65536), b""):
+                    digest.update(chunk)
+            mode = "100755" if target.stat().st_mode & 0o100 else "100644"
+            return "sha256:" + digest.hexdigest() + ":mode:" + mode
+        if target.exists():
+            return "exists"
+    except OSError:
+        return "unreadable"
+    return "missing"
+
+
+def _worktree_signatures(workspace: Path, paths) -> dict[str, str]:
+    return {path: _worktree_signature(workspace, path) for path in paths}
 
 
 def _index_paths(workspace: Path) -> set[str]:
@@ -472,6 +505,18 @@ def pre_task_snapshot(workspace: Path) -> dict[str, str]:
         return {}
     entries = _dirty_fingerprints(Path(workspace))
     entries[_INDEX_SNAPSHOT_KEY] = "\n".join(_index_paths(Path(workspace)))
+    # The porcelain statuses above change when only the index side moves
+    # (untracked -> staged, unstaged -> staged). Keep a status-independent
+    # worktree signature so attribution can tell that apart from real edits.
+    signature_paths = [
+        path
+        for path in entries
+        if path not in (_INDEX_SNAPSHOT_KEY, _CONTENT_SNAPSHOT_KEY)
+    ]
+    entries[_CONTENT_SNAPSHOT_KEY] = json.dumps(
+        _worktree_signatures(Path(workspace), signature_paths),
+        sort_keys=True,
+    )
     return entries
 
 
@@ -544,15 +589,39 @@ def task_produced_paths(
     current, renames = _dirty_entries_with_renames(Path(workspace))
     before = dict(pre_snapshot or {})
     index_marker = before.pop(_INDEX_SNAPSHOT_KEY, None)
+    content_marker = before.pop(_CONTENT_SNAPSHOT_KEY, None)
     pre_index: set[str] = set()
     if index_marker is not None:
         pre_index = {line for line in index_marker.split("\n") if line}
+    content_before: dict[str, str] = {}
+    if content_marker is not None:
+        try:
+            decoded = json.loads(content_marker)
+        except (TypeError, ValueError):
+            decoded = {}
+        if isinstance(decoded, dict):
+            content_before = {
+                str(path): str(signature)
+                for path, signature in decoded.items()
+                if isinstance(signature, str)
+            }
     prefixes = _relative_exclude_prefixes(workspace, exclude_paths)
     produced: list[str] = []
     for path, fingerprint in sorted(current.items()):
         if _is_excluded_path(path, prefixes):
             continue
         if path not in before or before[path] != fingerprint:
+            # A path present before the task with identical worktree content
+            # and mode but a different porcelain status was only staged (or
+            # unstaged) during the task. That is pre-existing user work, not
+            # task output, so leave it out of the commit.
+            if (
+                path in before
+                and path in content_before
+                and content_before[path].startswith(("sha256:", "link:"))
+                and _worktree_signature(workspace, path) == content_before[path]
+            ):
+                continue
             target = workspace / path
             if not (target.exists() or target.is_symlink()):
                 if not _tracked_in_head(workspace, path):
