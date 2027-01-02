@@ -707,9 +707,82 @@ class TaskTimeoutRuntimeTests(unittest.TestCase):
                 if e["kind"] == "harness_failed" and e.get("task_id") == "t1"
             )
             self.assertEqual(failed["classification"], "fallback_eligible")
+            self.assertEqual(failed["failure_kind"], "timeout")
             # With no retries the failed attempt is parked as blocked.
             self.assertEqual(task.attempts, 1)
             self.assertIn(task.state, {TaskState.FAILED, TaskState.BLOCKED})
+
+
+class TaskTimeoutDeadlineTests(unittest.TestCase):
+    def test_timeout_is_not_extended_by_large_poll_interval(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clock = FakeClock()
+            task = Task(
+                id="t1",
+                repo=str(root / "repo"),
+                model=MODEL,
+                task_timeout_seconds=0.3,
+                retries=0,
+                verify=False,
+                commit_required=False,
+            )
+            supervisor = _make_supervisor(
+                root,
+                task,
+                lambda _task: _ScriptedHarness(complete_after=None),
+                poll_interval_s=5.0,
+                sleep_fn=clock.sleep,
+                monotonic_fn=clock.monotonic,
+                cost_estimator=lambda _task, _model: None,
+            )
+            report = supervisor.run()
+
+            self.assertIs(report.outcome, RunOutcome.PARTIAL_FAILURE)
+            # A 5s poll interval must not stretch the 0.3s hard deadline.
+            self.assertLess(clock.now, 1.0, "timeout overshot the poll interval")
+            detected = [
+                e
+                for e in ledger_events(supervisor.ledger)
+                if e["kind"] == "timeout_detected"
+            ]
+            self.assertEqual(len(detected), 1)
+            self.assertEqual(detected[0]["timeout_s"], 0.3)
+
+
+class TaskTimeoutPersistenceTests(unittest.TestCase):
+    def test_restore_preserves_task_and_verify_timeouts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            task = Task(
+                id="endless-0001",
+                repo=str(root / "repo"),
+                model=MODEL,
+                task_timeout_seconds=7.5,
+                verify_timeout_seconds=30.0,
+                retries=0,
+                verify=False,
+                commit_required=False,
+                state=TaskState.BLOCKED,
+                attempts=1,
+                last_error="harness_failed:task timeout after 7.5s",
+            )
+            snapshot = Queue([task]).snapshot()
+            self.assertEqual(snapshot[0]["task_timeout_seconds"], 7.5)
+            self.assertEqual(snapshot[0]["verify_timeout_seconds"], 30.0)
+
+            # Simulate a supervisor restart rebuilding the endless round from
+            # the persisted task entry (the ID is not part of the static
+            # registry, so it is restored explicitly).
+            restored_queue = Queue([Task(id="static")])
+            restored_queue.restore_state(
+                snapshot, preserve_ids={"endless-0001"}
+            )
+            restored = restored_queue.get("endless-0001")
+            self.assertEqual(restored.task_timeout_seconds, 7.5)
+            self.assertEqual(restored.verify_timeout_seconds, 30.0)
+            self.assertEqual(restored.attempts, 1)
+            self.assertEqual(restored.state, TaskState.BLOCKED)
 
 
 def ledger_events(ledger: Ledger) -> list[dict[str, Any]]:

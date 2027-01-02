@@ -782,9 +782,21 @@ class Supervisor:
                 else (0.001 if deadline is not None else 0.0)
             )
             while interval_s > 0 and status is HarnessStatus.RUNNING:
-                if deadline is not None and self._monotonic_fn() >= deadline:
+                now_s = self._monotonic_fn()
+                if deadline is not None:
+                    remaining_s = deadline - now_s
+                    if remaining_s <= 0:
+                        return self._timeout_result(harness, task_id, timeout_s)
+                # Never sleep past the deadline: a large poll interval must not stretch
+                # the hard wall-clock budget.
+                interval_for_sleep = (
+                    min(interval_s, remaining_s)
+                    if deadline is not None
+                    else interval_s
+                )
+                if interval_for_sleep <= 0:
                     return self._timeout_result(harness, task_id, timeout_s)
-                self.sleep_fn(interval_s)
+                self.sleep_fn(interval_for_sleep)
                 events = harness.poll_events()
                 events_total += len(events)
                 if events:
@@ -1085,6 +1097,11 @@ class Supervisor:
                 classification = classify_failure(
                     message, kind=result.error_kind
                 )
+                failure_fields = (
+                    {"failure_kind": "timeout"}
+                    if result.error_kind == "timeout"
+                    else {}
+                )
                 self._ledger(
                     "harness_failed",
                     task_id=task.id,
@@ -1092,6 +1109,7 @@ class Supervisor:
                     model=choice.model,
                     error=redact_text(message),
                     classification=classification.value,
+                    **failure_fields,
                 )
                 self._progress(
                     task.id,
@@ -1125,6 +1143,7 @@ class Supervisor:
                     model=choice.model,
                     reason=redact_text(message),
                     classification=classification.value,
+                    **failure_fields,
                 )
                 retry = classification is not FailureClass.FAIL_FAST
                 failed = self.queue.fail(

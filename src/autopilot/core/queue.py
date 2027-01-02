@@ -27,7 +27,11 @@ from .models import (
     TaskState,
 )
 from .policy import Policy
-from .registry import parse_registry_mapping
+from .registry import (
+    _parse_endless_verify_timeout,
+    _parse_task_timeout_seconds,
+    parse_registry_mapping,
+)
 
 # A task blocked for one of these reasons is blocked by a dependency only;
 # refresh_ready() may re-evaluate it and promote it back to READY once the
@@ -55,6 +59,8 @@ _KNOWN_FIELDS = frozenset(
         "stall_seconds",
         "stall_policy",
         "stall_windows",
+        "verify_timeout_seconds",
+        "task_timeout_seconds",
         "lease_seconds",
         "lease_ttl_seconds",
     }
@@ -97,6 +103,20 @@ def _coerce_task(entry: dict[str, Any], defaults: dict[str, Any]) -> Task:
         stall_windows=merged.get("stall_windows"),
         lease_seconds=(
             float(lease_seconds) if lease_seconds is not None else None
+        ),
+        task_timeout_seconds=(
+            _parse_task_timeout_seconds(
+                merged["task_timeout_seconds"], "task_timeout_seconds"
+            )
+            if merged.get("task_timeout_seconds") is not None
+            else None
+        ),
+        verify_timeout_seconds=(
+            _parse_endless_verify_timeout(
+                merged["verify_timeout_seconds"], "verify_timeout_seconds"
+            )
+            if merged.get("verify_timeout_seconds") is not None
+            else None
         ),
         extra=extra,
     )

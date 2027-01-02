@@ -31,6 +31,14 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
 
 ### Fixed
 
+- **A restored endless round could lose its wall-clock budgets, and a large
+  poll interval could delay the hard task timeout.** `Queue.restore_state`
+  now preserves `task_timeout_seconds` and `verify_timeout_seconds` when
+  rebuilding ephemeral endless task entries (invalid/negative/non-finite
+  values still fail closed), and the harness watchdog now sleeps to, never
+  past, the timeout deadline even when the poll interval is large. Covered
+  by regression tests in `src/tests/test_task_timeout.py` (restore snapshot
+  round-trip and a 5s-poll/0.3s-budget fake-clock deadline test).
 - **A spend-cap stop dropped the terminal reason on rebuild:** a run stopped
   by a spend cap (before a claim or after a harness attempt) saves
   `cost_stopped` with `stop_reason: cost_cap:<task>` but writes only
