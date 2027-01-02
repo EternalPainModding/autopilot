@@ -158,21 +158,29 @@ Key fields:
   legitimate slow verification, and `stall_seconds: 0` disables only stall
   detection, never the verification bound. When set it must be positive.
 - `lease_seconds` — lease expiry for crash/stale-lease recovery.
-- `endless` — optional block with `enabled`, `model`, `repos`,
+- `endless` — optional block with `enabled`, `model`, `models` (an optional
+  rotation of alternate model ids, one per round), `fallback_model`, `repos`,
   `max_consecutive_failures`, `sleep_seconds`, `themes`,
   `snapshot_before_start`, `check_progress`, `max_rounds`. Repo entries and
   the endless block also accept `stall_seconds`, `stall_policy`/`stall_action`,
   and `stall_windows`; repo entries may additionally override `model`,
   `branch`, `harness`, `verify_commands`, `verify`, `commit_required`,
-  `retries`, `verify_timeout_seconds`, and `fallback_model` per round. They
-  resolve repo entry > endless level > defaults for every endless round, and
-  malformed values are configuration errors (exit `2` before any paid
-  attempt). An explicit `null` is the unset sentinel and falls through to the
-  endless level, then defaults; for text/command overrides an empty string or
-  list is treated the same way (`false`/`0` remain boolean values). The
-  endless-level `model`/`harness` must themselves be strings (a YAML mapping
-  or list there is a configuration error), and every repo entry must name a
-  non-empty string `repo` path.
+  `retries`, `verify_timeout_seconds`, and `fallback_model` per round.
+  These settings and the endless-level overrides resolve repo entry > endless
+  level > defaults for every endless round, and malformed values are
+  configuration errors (exit `2` before any paid attempt). A per-round model
+  is the theme model (when the theme defines one), else the repo `model`,
+  else the endless `models` entry for that round, else the endless `model`.
+  `models` accepts a string (single model) or a list of non-empty strings;
+  an empty or null value is unset. An explicit `null` is the unset sentinel
+  and falls through to the endless level, then defaults; for text/command
+  overrides an empty string or list is treated the same way
+  (`false`/`0` remain boolean values). The endless-level `model`/`harness`
+  must themselves be strings (a YAML mapping or list there is a configuration
+  error), as must every `models` entry and every repo entry's `repo` path (a
+  non-empty string). An endless-level `fallback_model` resolves like the
+  other overrides (repo > endless > defaults) and is validated like a model
+  id (a non-empty string; explicit null falls through).
 
 Git safety: commits are created on the task branch and stage only paths
 changed/created by the task; pre-existing dirty/untracked files are left

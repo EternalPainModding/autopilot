@@ -11,6 +11,15 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
 
 ### Fixed
 
+- **Endless `models` rotation and endless `fallback_model` now honored:**
+  previously `resolve_round_spec` read the endless-level `models` with
+  `str()` coercion (a number entry became a bogus model id, while a mapping
+  or number was silently dropped in favor of the base model) and never
+  consulted an endless-level `fallback_model` at all, so it silently used
+  defaults. The YAML parser now normalizes/validates `models` (string or list
+  of non-empty strings; empty/null unset) and endless `fallback_model`
+  (non-empty string; null unset), and `resolve_round_spec` revalidates both
+  for programmatic configs; malformed values exit `2` before any paid round.
 - **Endless-level model/harness and repo paths fail closed:** previously
   an endless-level `model: {bad: shape}` or `harness: [x]` was silently
   `str()`-ified into a bogus model/harness id, a repo entry with a numeric,
