@@ -522,6 +522,14 @@ def resolve_round_spec(
             "endless: extra must be a mapping of override names to values"
         )
     endless_extra = endless.extra
+    # Validate the endless-level verification budget up front: a malformed
+    # programmatic value must fail closed even when a repo entry would
+    # override it, matching the YAML parser's load-time rejection.
+    endless_verify_timeout = endless_extra.get("verify_timeout_seconds")
+    if endless_verify_timeout is not None:
+        _repo_timeout(
+            endless_verify_timeout, "endless: verify_timeout_seconds"
+        )
     # Defense in depth for programmatic EndlessConfigs: endless-level model
     # and harness must be strings (or unset); silently stringifying a mapping
     # or list here would send the run to a bogus model/harness.
@@ -632,7 +640,7 @@ def resolve_round_spec(
     verify_timeout_seconds = _repo_setting(
         repo_entry,
         "verify_timeout_seconds",
-        endless_value=None,
+        endless_value=endless_verify_timeout,
         default_value=defaults.verify_timeout_seconds,
         coerce=_repo_timeout,
     )

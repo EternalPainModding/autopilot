@@ -326,6 +326,25 @@ def _parse_endless_stall_seconds(value: Any, field_name: str) -> float | None:
     return number
 
 
+def _parse_endless_verify_timeout(value: Any, field_name: str) -> float | None:
+    """Validate an endless-level verification budget; None stays unset.
+
+    Mirrors the repo-entry rules: booleans and non-numeric values are
+    configuration errors, and the budget must be finite and strictly positive.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ConfigError(f"{field_name} must be a number")
+    try:
+        timeout = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ConfigError(f"{field_name} must be a number") from exc
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ConfigError(f"{field_name} must be finite and > 0")
+    return timeout
+
+
 def _coerce_verify(value: Any) -> bool | str:
     if isinstance(value, bool):
         return value
@@ -696,24 +715,10 @@ def _parse_endless(raw: Any) -> EndlessConfig:
                         repo_entry.get("verify"), "endless: repo verify"
                     )
             if "verify_timeout_seconds" in repo_entry:
-                timeout_raw = repo_entry.get("verify_timeout_seconds")
-                if timeout_raw is not None:
-                    if isinstance(timeout_raw, bool):
-                        raise ConfigError(
-                            "endless: repo verify_timeout_seconds must be a number"
-                        )
-                    try:
-                        timeout_number = float(timeout_raw)
-                    except (TypeError, ValueError, OverflowError) as exc:
-                        raise ConfigError(
-                            "endless: repo verify_timeout_seconds must be a number"
-                        ) from exc
-                    if not math.isfinite(timeout_number) or timeout_number <= 0:
-                        raise ConfigError(
-                            "endless: repo verify_timeout_seconds must be "
-                            "finite and > 0"
-                        )
-                    repo_entry["verify_timeout_seconds"] = timeout_number
+                repo_entry["verify_timeout_seconds"] = _parse_endless_verify_timeout(
+                    repo_entry.get("verify_timeout_seconds"),
+                    "endless: repo verify_timeout_seconds",
+                )
             if "verify_commands" in repo_entry:
                 if repo_entry.get("verify_commands") is not None:
                     commands = _string_list(
@@ -850,6 +855,15 @@ def _parse_endless(raw: Any) -> EndlessConfig:
             extra.pop("models", None)
         else:
             extra["models"] = models
+    # The endless block also accepts a verification budget; it resolves repo
+    # entry > endless level > defaults like the other endless overrides.
+    # Validate it here so a malformed value cannot be parked in extra and
+    # silently ignored at resolve time (it used to fall through to defaults).
+    if "verify_timeout_seconds" in raw:
+        extra["verify_timeout_seconds"] = _parse_endless_verify_timeout(
+            raw.get("verify_timeout_seconds"),
+            "endless: verify_timeout_seconds",
+        )
     # The endless block also accepts a fallback_model override (documented in
     # PRODUCT_QUICKSTART as repo > endless > defaults, and present in the
     # shipped endless config); without this it was parked in extra and ignored.

@@ -1106,5 +1106,162 @@ class EndlessModelRotationAndFallbackTests(unittest.TestCase):
         self.assertEqual(spec.fallback_model, "endless-fb")
 
 
+class EndlessLevelVerifyTimeoutTests(unittest.TestCase):
+    """Round 22: endless-level ``verify_timeout_seconds`` resolves and validates.
+
+    The budget used to be parked in ``EndlessConfig.extra`` at the endless
+    level and never read by ``resolve_round_spec``, so it silently fell through
+    to defaults even though repo entries honored it. The parser now validates
+    and keeps it in extra, resolution passes it through with the same repo >
+    endless > defaults precedence as the other overrides, and malformed values
+    fail closed (exit 2 at YAML load, ConfigError for programmatic configs).
+    """
+
+    def _resolve_data(self, data, *, round_number: int = 1):
+        registry = parse_registry_mapping(data)
+        with tempfile.TemporaryDirectory() as tmp:
+            return resolve_round_spec(
+                registry.endless,
+                round_number=round_number,
+                state_dir=Path(tmp),
+                defaults=registry.defaults,
+            )
+
+    def _resolve(
+        self,
+        *,
+        repo_extra: dict | None = None,
+        endless_extra: dict | None = None,
+        defaults: dict | None = None,
+    ):
+        data = _endless_registry()
+        if repo_extra is not None:
+            data["endless"]["repos"][0].update(repo_extra)
+        data["endless"].update(endless_extra or {})
+        if defaults is not None:
+            data["defaults"] = defaults
+        return self._resolve_data(data)
+
+    def test_endless_level_beats_defaults(self):
+        spec = self._resolve(
+            endless_extra={"verify_timeout_seconds": 120},
+            defaults={"verify_timeout_seconds": 300},
+        )
+        self.assertEqual(spec.verify_timeout_seconds, 120.0)
+        # The budget reaches the runner Task through to_task().
+        self.assertEqual(spec.to_task().verify_timeout_seconds, 120.0)
+
+    def test_repo_entry_beats_endless_level(self):
+        spec = self._resolve(
+            repo_extra={"verify_timeout_seconds": 60},
+            endless_extra={"verify_timeout_seconds": 120},
+            defaults={"verify_timeout_seconds": 300},
+        )
+        self.assertEqual(spec.verify_timeout_seconds, 60.0)
+
+    def test_defaults_used_when_unset(self):
+        spec = self._resolve(defaults={"verify_timeout_seconds": 300})
+        self.assertEqual(spec.verify_timeout_seconds, 300.0)
+
+    def test_explicit_null_falls_through_to_defaults(self):
+        spec = self._resolve(
+            endless_extra={"verify_timeout_seconds": None},
+            defaults={"verify_timeout_seconds": 300},
+        )
+        self.assertEqual(spec.verify_timeout_seconds, 300.0)
+
+    def test_numeric_string_is_accepted(self):
+        spec = self._resolve(
+            endless_extra={"verify_timeout_seconds": "3600"},
+            defaults={"verify_timeout_seconds": 300},
+        )
+        self.assertEqual(spec.verify_timeout_seconds, 3600.0)
+
+    def test_malformed_endless_timeout_rejected_at_parse(self):
+        for bad in (
+            True,
+            False,
+            0,
+            0.0,
+            -1,
+            -0.5,
+            "soon",
+            float("nan"),
+            float("inf"),
+            [],
+            {},
+        ):
+            with self.subTest(bad=repr(bad)):
+                data = _endless_registry(
+                    verify_timeout_seconds=bad,
+                    defaults={"verify_timeout_seconds": 300},
+                )
+                with self.assertRaises(ConfigError):
+                    parse_registry_mapping(data)
+
+    def test_malformed_repo_timeout_rejected_at_parse(self):
+        for bad in (
+            True,
+            False,
+            0,
+            -1,
+            "soon",
+            float("nan"),
+            float("inf"),
+            [],
+            {},
+        ):
+            with self.subTest(bad=repr(bad)):
+                data = _endless_registry()
+                data["endless"]["repos"][0]["verify_timeout_seconds"] = bad
+                with self.assertRaises(ConfigError):
+                    parse_registry_mapping(data)
+
+    def test_programmatic_endless_timeout_valid(self):
+        config = EndlessConfig(
+            enabled=True,
+            model="base-m",
+            repos=({"repo": "."},),
+            extra={"verify_timeout_seconds": 90},
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = resolve_round_spec(
+                config, round_number=1, state_dir=Path(tmp)
+            )
+        self.assertEqual(spec.verify_timeout_seconds, 90.0)
+
+    def test_programmatic_endless_timeout_malformed_fails_closed(self):
+        # Up-front validation: a malformed endless value is rejected even when
+        # a repo entry would shadow it in that round.
+        config = EndlessConfig(
+            enabled=True,
+            model="base-m",
+            repos=({"repo": ".", "verify_timeout_seconds": 60},),
+            extra={"verify_timeout_seconds": 0},
+        )
+        for bad in (
+            True,
+            False,
+            0,
+            -1,
+            "fast",
+            float("nan"),
+            float("inf"),
+            [],
+            {},
+        ):
+            with self.subTest(bad=repr(bad)):
+                with tempfile.TemporaryDirectory() as tmp:
+                    with self.assertRaises(ConfigError):
+                        resolve_round_spec(
+                            replace(
+                                config,
+                                extra={"verify_timeout_seconds": bad},
+                            ),
+                            round_number=2,
+                            state_dir=Path(tmp),
+                        )
+
+
 if __name__ == "__main__":
     unittest.main()
