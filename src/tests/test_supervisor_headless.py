@@ -429,6 +429,12 @@ class SupervisorCostTests(unittest.TestCase):
             self.assertEqual(state["status"], "cost_stopped")
             self.assertIn("cost_cap", state["stop_reason"])
 
+            # Round 33: cost_blocked/cost_stop replaced the paired ``stop``
+            # event, so a ledger rebuild used to lose the run reason/status.
+            rebuilt = rebuild_state_from_ledger(ledger.read_all())
+            self.assertEqual(rebuilt["status"], "cost_stopped")
+            self.assertEqual(rebuilt["stop_reason"], state["stop_reason"])
+
     def test_cost_cap_breach_after_run_hard_stops_without_retry(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -457,6 +463,51 @@ class SupervisorCostTests(unittest.TestCase):
             self.assertEqual(task.attempts, 1)
             self.assertEqual(task.last_error, "cost_cap_exceeded")
             self.assertEqual(_ledger_kinds(ledger).count("cost_blocked"), 1)
+
+    def test_cost_cap_breach_after_run_rebuild_keeps_stop_reason(self):
+        # Regression (round 33): a spend-cap breach after the run writes
+        # ``cost_blocked``/``cost_stop`` but no paired ``stop`` event, so a
+        # ledger rebuild (corrupt state, watchdog recovery,
+        # ``--rebuild-state``) used to drop the terminal status/reason.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            policy = Policy(max_task_cost_usd=0.10)
+            supervisor, queue, store, ledger = _make_env(
+                tmp_path,
+                [
+                    Task(
+                        id="t1",
+                        model="provider-a/model-a",
+                        commit_required=False,
+                        retries=3,
+                    )
+                ],
+                policy=policy,
+                harness_factory=lambda task: OpenCodeHarness(
+                    auto_complete=True,
+                    stub_estimate_usd=0.05,
+                    stub_cost_usd=0.50,
+                ),
+            )
+            report = supervisor.run()
+            self.assertEqual(report.outcome, RunOutcome.COST_STOPPED)
+            live = json.loads(store.state_path.read_text(encoding="utf-8"))
+            self.assertEqual(live["status"], "cost_stopped")
+            self.assertEqual(live["stop_reason"], "cost_cap:t1")
+
+            rebuilt = rebuild_state_from_ledger(ledger.read_all())
+            self.assertEqual(rebuilt["status"], "cost_stopped")
+            self.assertEqual(rebuilt["stop_reason"], "cost_cap:t1")
+            self.assertEqual(
+                {task["id"]: task["state"] for task in rebuilt["tasks"]},
+                {task["id"]: task["state"] for task in live["tasks"]},
+            )
+
+            # Watchdog/``--rebuild-state`` path: corrupt state is replaced.
+            store.state_path.write_text("{broken", encoding="utf-8")
+            saved = store.rebuild_from_ledger()
+            self.assertEqual(saved["status"], "cost_stopped")
+            self.assertEqual(saved["stop_reason"], "cost_cap:t1")
 
     def test_uncapped_run_records_reported_and_unknown_cost(self):
         with tempfile.TemporaryDirectory() as tmp:
