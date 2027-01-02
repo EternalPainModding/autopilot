@@ -11,6 +11,18 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
 
 ### Fixed
 
+- **A spend-cap stop dropped the terminal reason on rebuild:** a run stopped
+  by a spend cap (before a claim or after a harness attempt) saves
+  `cost_stopped` with `stop_reason: cost_cap:<task>` but writes only
+  `cost_blocked`/`cost_stop` ledger events, never a paired `stop` event.
+  `rebuild_state_from_ledger` ignored those kinds, so a rebuild after a crash
+  (or via `--rebuild-state`) produced an idle run with no reason and lost the
+  `cost_stopped` status. The rebuild now derives the run reason from the
+  cost-stop events, and a later `stop` still overrides. Covered by
+  `src/tests/test_state_recovery.py` (2 unit tests) and
+  `src/tests/test_supervisor_headless.py::SupervisorCostTests`
+  (`test_cost_cap_breach_after_run_rebuild_keeps_stop_reason` plus the claim-time
+  parity assertions in `test_cost_cap_unknown_estimate_blocks_before_claim`).
 - **Ledger alert backfill re-delivered every historical incident:** repeated
   `emit_alerts_from_ledger` or a supervisor stop after the dedupe window re-sent
   old `cost_stop` alerts because pruning used an absolute difference against
