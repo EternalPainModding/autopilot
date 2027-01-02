@@ -296,7 +296,7 @@ def apply_retry_blocked(
             message="retry refused: STOP is active; clear STOP first",
             task_id=task_id,
         )
-    outcome: dict[str, Any] = {"requeued": [], "skipped": []}
+    outcome: dict[str, Any] = {"requeued": [], "skipped": [], "target_found": False}
 
     def mutate(state: dict[str, Any]) -> dict[str, Any] | None:
         tasks = state.get("tasks")
@@ -317,6 +317,7 @@ def apply_retry_blocked(
             if task_id is not None:
                 if entry_id != task_id:
                     continue
+                outcome["target_found"] = True
                 if current not in explicit_eligible:
                     outcome["skipped"].append(f"{entry_id}:{current}")
                     continue
@@ -348,7 +349,9 @@ def apply_retry_blocked(
     store.update(mutate)
     requeued = outcome["requeued"]
     if not requeued:
-        if task_id is not None and outcome["skipped"]:
+        if task_id is not None and not outcome.get("target_found"):
+            message = f"retry refused: task {task_id} not found in state"
+        elif task_id is not None and outcome["skipped"]:
             message = (
                 f"retry refused: task {task_id} is "
                 f"{outcome['skipped'][0].split(':', 1)[-1]}, not blocked/failed"

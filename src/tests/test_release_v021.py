@@ -940,6 +940,49 @@ class RecoveryAndControlTests(unittest.TestCase):
             state = json.loads((state_dir / "state.json").read_text(encoding="utf-8"))
             self.assertEqual(state["tasks"][0]["state"], "done")
 
+    def test_retry_unknown_task_reports_not_found(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            StateStore(state_dir).save(
+                {
+                    "version": 2,
+                    "status": "partial_failure",
+                    "running": False,
+                    "current_task": None,
+                    "tasks": [
+                        {"id": "blocked", "state": "blocked", "attempts": 1},
+                        {"id": "done", "state": "done", "attempts": 1},
+                    ],
+                }
+            )
+            code, out, err = _run_cli(
+                ["retry", "--state-dir", str(state_dir), "--task", "missing"],
+                state_dir,
+            )
+            self.assertEqual(code, int(ExitCode.ERROR), err)
+            self.assertIn("not found", out)
+            self.assertNotIn("no blocked or failed tasks", out)
+
+            code, out, err = _run_cli(
+                ["retry", "--state-dir", str(state_dir), "--task", "done"],
+                state_dir,
+            )
+            self.assertEqual(code, int(ExitCode.ERROR), err)
+            self.assertIn("is done, not blocked/failed", out)
+
+            state = json.loads(
+                (state_dir / "state.json").read_text(encoding="utf-8")
+            )
+            by_id = {task["id"]: task["state"] for task in state["tasks"]}
+            self.assertEqual(by_id["blocked"], "blocked")
+            self.assertEqual(by_id["done"], "done")
+            retry_kinds = [
+                event["kind"]
+                for event in Ledger(state_dir / "ledger.jsonl").read_all()
+                if event["kind"] in {"task_transition", "retry_blocked"}
+            ]
+            self.assertEqual(retry_kinds, [])
+
     def test_stop_updates_queued_task_states_atomically(self):
         with tempfile.TemporaryDirectory() as tmp:
             state_dir = Path(tmp) / "state"

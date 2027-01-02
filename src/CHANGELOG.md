@@ -32,6 +32,10 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
   index while HEAD still contained it. The commit now records the rename's
   source when the destination is task-owned; an untouched pre-existing staged
   rename still stays out of the task commit.
+- **Retry reports unknown task ids accurately:** `autopilot retry --task <id>`
+  now says `retry refused: task <id> not found in state` when the id is
+  absent, instead of the misleading generic "no blocked or failed tasks to
+  requeue". A known-but-not-requeueable task keeps its state-specific refusal.
 - **Watchdog rebuilds quarantined state from the ledger:** when `state.json`
   is corrupt but `ledger.jsonl` has task history, `watchdog --fix` now rebuilds
   the task queue and saves it (marked as recovered) instead of writing an
@@ -43,8 +47,10 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
 - Regression coverage for the endless cost-cap `stop_reason` invariant, TUI
   endless-phase rendering, single-file fingerprint exclusion, the index-only
   phantom commit case, staged-rename commits (task renames, untouched
-  pre-existing renames, edited pre-existing destinations), and watchdog
-  rebuilding a quarantined state from the ledger.
+  pre-existing renames, edited pre-existing destinations), watchdog
+  rebuilding a quarantined state from the ledger, and targeted `retry` of an
+  unknown id (clear refusal, no state/ledger mutation) plus a known `done`
+  task's state-specific refusal.
 
 ## [0.2.1] — 2027-01-01
 
