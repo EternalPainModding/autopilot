@@ -42,6 +42,7 @@ from autopilot.core.process import (
     LeaderLock,
     clear_pid_file,
     process_start_ticks,
+    terminate_process_group,
     write_pid_file,
 )
 from autopilot.core.queue import Queue
@@ -172,6 +173,26 @@ def _verify_budget_seconds(task: Task, defaults: Any | None) -> float:
     if not math.isfinite(budget) or budget <= 0:
         return DEFAULT_VERIFY_TIMEOUT_SECONDS
     return budget
+
+
+def _task_timeout_seconds(task: Task, defaults: Any | None) -> float:
+    """Resolve the per-attempt wall-clock budget; ``0``/absent disables."""
+    candidate = task.task_timeout_seconds
+    if candidate is None:
+        candidate = getattr(defaults, "task_timeout_seconds", None)
+    if candidate is None:
+        return 0.0
+    if isinstance(candidate, bool):
+        raise ConfigError("task_timeout_seconds must be a number")
+    try:
+        seconds = float(candidate)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ConfigError("task_timeout_seconds must be a number") from exc
+    if not math.isfinite(seconds) or seconds < 0:
+        raise ConfigError(
+            "task_timeout_seconds must be finite and >= 0 (0 disables)"
+        )
+    return seconds
 
 
 _ENDLESS_ROUND_ID_RE = re.compile(r"^endless-\d+$")
@@ -669,14 +690,70 @@ class Supervisor:
             )
         return result
 
+    def _timeout_result(
+        self,
+        harness: HarnessAdapter,
+        task_id: str,
+        timeout_s: float,
+    ) -> HarnessResult:
+        """Terminate the harness process group and report a ``timeout`` failure.
+
+        SIGTERM is sent to the whole group first; a short grace period is
+        allowed before SIGKILL, so orphaned children cannot survive. The
+        harness adapter is cancelled afterwards too so its own bookkeeping
+        trips even when it exposes no process-group id. Classification comes
+        from ``HarnessResult.error_kind="timeout"``.
+        """
+        pgid = self._safe_pgid(harness)
+        self._ledger(
+            "timeout_detected",
+            task_id=task_id,
+            timeout_s=timeout_s,
+            pgid=pgid,
+            policy="terminate_process_group",
+        )
+        terminated = False
+        if pgid is not None:
+            try:
+                terminated = terminate_process_group(pgid, grace_s=2.0)
+            except Exception:
+                terminated = False
+        try:
+            harness.cancel()
+        except Exception as exc:  # pragma: no cover - defensive cleanup
+            self._ledger(
+                "timeout_cancel_error",
+                task_id=task_id,
+                error=redact_text(str(exc), limit=300),
+            )
+        self._ledger(
+            "timeout_action",
+            task_id=task_id,
+            pgid=pgid,
+            terminated=terminated,
+            grace_s=2.0,
+        )
+        return HarnessResult(
+            completed=False,
+            error=f"task timeout after {timeout_s:g}s",
+            error_kind="timeout",
+            cost_usd=self._safe_cost(harness),
+        )
+
     def _drive_harness(
         self, harness: HarnessAdapter, task_id: str, task: Task, workspace: Path
     ) -> HarnessResult:
+        timeout_s = _task_timeout_seconds(
+            task, getattr(self.registry, "defaults", None)
+        )
+        deadline = (
+            self._monotonic_fn() + timeout_s if timeout_s > 0 else None
+        )
         events = harness.poll_events()
         self._record_events(task_id, events)
         events_total = len(events)
         status = harness.status()
-        if status is HarnessStatus.RUNNING and self.poll_interval_s > 0:
+        if status is HarnessStatus.RUNNING:
             policy = self._resolve_stall_policy(task)
             window_s = (
                 float(task.stall_seconds)
@@ -697,8 +774,17 @@ class Supervisor:
                     event_count=events_total,
                     workspace_fingerprint=workspace_fingerprint(workspace),
                 )
-            while status is HarnessStatus.RUNNING:
-                self.sleep_fn(self.poll_interval_s)
+            # Keep polling even when poll_interval_s is 0 so a watchdog can
+            # still fire; the tiny interval only applies with a deadline.
+            interval_s = (
+                self.poll_interval_s
+                if self.poll_interval_s > 0
+                else (0.001 if deadline is not None else 0.0)
+            )
+            while interval_s > 0 and status is HarnessStatus.RUNNING:
+                if deadline is not None and self._monotonic_fn() >= deadline:
+                    return self._timeout_result(harness, task_id, timeout_s)
+                self.sleep_fn(interval_s)
                 events = harness.poll_events()
                 events_total += len(events)
                 if events:

@@ -9,6 +9,26 @@ community-ready rewrite.
 
 Endless-phase resilience and commit-safety hardening on top of 0.2.1.
 
+### Added
+
+- **Per-attempt wall-clock task timeout with process-group kill:**
+  `task_timeout_seconds` (default `0`/off) bounds one harness attempt. On
+  expiry the supervisor sends `SIGTERM` to the harness's process group and
+  `SIGKILL` after a short grace (2s), so orphaned children die too; the
+  attempt is classified `timeout` and emits `timeout_detected`/`timeout_action`
+  ledger events before the downstream `harness_failed`. Timeouts are
+  fallback-eligible and retryable through the existing failure classifier and
+  retry budget, unlike a silent kill; verification keeps its own
+  `verify_timeout_seconds` budget. The setting is accepted on tasks, defaults,
+  and endless config, resolving repo entry > endless level > defaults for
+  endless rounds. An explicit `null` is the off switch at that tier in YAML
+  (and in programmatic endless repo entries); a programmatic
+  `Task(task_timeout_seconds=None)` continues the existing `None`-means-inherit
+  convention, so pass `0` to force it off programmatically. Malformed, negative, non-finite, or boolean values fail closed as
+  configuration errors (CLI exit `2`). Covered by
+  `src/tests/test_task_timeout.py` (fake clock, retry/lead ledger,
+  process-group children, endless precedence, config validation, CLI exit `2`).
+
 ### Fixed
 
 - **A spend-cap stop dropped the terminal reason on rebuild:** a run stopped

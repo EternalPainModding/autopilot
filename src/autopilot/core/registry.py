@@ -36,6 +36,7 @@ TASK_FIELDS = frozenset(
         "stall_seconds",
         "stall_policy",
         "stall_windows",
+        "task_timeout_seconds",
         "lease_seconds",
         "verify_timeout_seconds",
     }
@@ -92,6 +93,7 @@ DEFAULT_FIELDS = frozenset(
         "lease_seconds",
         "lease_ttl_seconds",
         "verify_timeout_seconds",
+        "task_timeout_seconds",
     }
 )
 
@@ -106,6 +108,7 @@ class RegistryDefaults:
     stall_seconds: float = 3600.0
     stall_policy: str | None = None
     stall_windows: int | None = None
+    task_timeout_seconds: float = 0.0
     stop_after: str | None = None
     verify_timeout_seconds: float = DEFAULT_VERIFY_TIMEOUT_SECONDS
     lease_seconds: float = 3600.0
@@ -125,6 +128,7 @@ class RegistryDefaults:
             "stall_seconds": self.stall_seconds,
             "stall_policy": self.stall_policy,
             "stall_windows": self.stall_windows,
+            "task_timeout_seconds": self.task_timeout_seconds,
             "stop_after": self.stop_after,
             "verify_timeout_seconds": self.verify_timeout_seconds,
             "lease_seconds": self.lease_seconds,
@@ -345,6 +349,27 @@ def _parse_endless_verify_timeout(value: Any, field_name: str) -> float | None:
     return timeout
 
 
+def _parse_task_timeout_seconds(value: Any, field_name: str) -> float | None:
+    """Validate a per-attempt wall-clock budget; ``0`` disables (off).
+
+    ``None`` is returned unchanged so callers decide whether an explicit null
+    means "unset" at that tier or "off"; ``0`` is the explicit off switch and
+    is valid. Booleans and non-finite or negative values are configuration
+    errors.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ConfigError(f"{field_name} must be a number")
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ConfigError(f"{field_name} must be a number") from exc
+    if not math.isfinite(seconds) or seconds < 0:
+        raise ConfigError(f"{field_name} must be finite and >= 0 (0 disables)")
+    return seconds
+
+
 def _coerce_verify(value: Any) -> bool | str:
     if isinstance(value, bool):
         return value
@@ -523,6 +548,11 @@ def _parse_defaults(raw: Any) -> RegistryDefaults:
         lease_seconds=_as_float(
             lease_raw, "lease_seconds", task_id="defaults", minimum=0.0
         ),
+        task_timeout_seconds=_parse_task_timeout_seconds(
+            raw.get("task_timeout_seconds"),
+            "defaults: task_timeout_seconds",
+        )
+        or 0.0,
         repo=repo,
         branch=branch,
         model=model,
@@ -557,6 +587,7 @@ def _parse_task(
         "stall_policy": defaults.stall_policy,
         "stall_windows": defaults.stall_windows,
         "verify_timeout_seconds": defaults.verify_timeout_seconds,
+        "task_timeout_seconds": defaults.task_timeout_seconds,
         "lease_seconds": defaults.lease_seconds,
     }
     # Explicit null means "unset": inherit the default instead of
@@ -569,6 +600,10 @@ def _parse_task(
             if k != "state" and v is not None
         }
     )
+    if "task_timeout_seconds" in entry:
+        # An explicit null disables this budget (off) rather than inheriting
+        # defaults.task_timeout_seconds; an omitted key still inherits.
+        merged["task_timeout_seconds"] = entry["task_timeout_seconds"]
     extra = {
         str(k): v for k, v in entry.items() if k not in TASK_FIELDS and k != "state"
     }
@@ -660,6 +695,11 @@ def _parse_task(
             task_id=task_id,
             default=defaults.verify_timeout_seconds,
         ),
+        task_timeout_seconds=_parse_task_timeout_seconds(
+            merged.get("task_timeout_seconds"),
+            f"task {task_id}: task_timeout_seconds",
+        )
+        or 0.0,
         lease_seconds=_as_float(
             merged.get("lease_seconds", 3600.0),
             "lease_seconds",
@@ -764,6 +804,11 @@ def _parse_endless(raw: Any) -> EndlessConfig:
                 repo_entry["verify_timeout_seconds"] = _parse_endless_verify_timeout(
                     repo_entry.get("verify_timeout_seconds"),
                     "endless: repo verify_timeout_seconds",
+                )
+            if "task_timeout_seconds" in repo_entry:
+                repo_entry["task_timeout_seconds"] = _parse_task_timeout_seconds(
+                    repo_entry.get("task_timeout_seconds"),
+                    "endless: repo task_timeout_seconds",
                 )
             if "verify_commands" in repo_entry:
                 if repo_entry.get("verify_commands") is not None:
@@ -909,6 +954,14 @@ def _parse_endless(raw: Any) -> EndlessConfig:
         extra["verify_timeout_seconds"] = _parse_endless_verify_timeout(
             raw.get("verify_timeout_seconds"),
             "endless: verify_timeout_seconds",
+        )
+    if "task_timeout_seconds" in raw:
+        # Keep explicit None here so resolution treats it as an off switch at
+        # this tier (0.0) instead of falling through to endless/defaults; a
+        # malformed value still raises below.
+        extra["task_timeout_seconds"] = _parse_task_timeout_seconds(
+            raw.get("task_timeout_seconds"),
+            "endless: task_timeout_seconds",
         )
     # The endless block also accepts a fallback_model override (documented in
     # PRODUCT_QUICKSTART as repo > endless > defaults, and present in the

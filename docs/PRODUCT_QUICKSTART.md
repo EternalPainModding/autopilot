@@ -157,16 +157,27 @@ Key fields:
   It is independent of `stall_seconds`: a small stall window must not kill a
   legitimate slow verification, and `stall_seconds: 0` disables only stall
   detection, never the verification bound. When set it must be positive.
+- `task_timeout_seconds` — hard wall-clock budget for one harness attempt
+  (default: off, `0`/unset). On expiry the supervisor terminates the harness
+  process group with `SIGTERM`, then `SIGKILL` after a short grace period, so
+  stray children die too; the failure is classified `timeout` and is
+  fallback-eligible/retryable like stall. Verification is separate and bounded
+  by `verify_timeout_seconds`. Positive values are validated; malformed,
+  negative, non-finite, or boolean values are configuration errors (exit `2`
+  before any paid attempt). YAML `null` at the task/endless/repo-entry level
+  means off at that tier; unset task values fall back to `defaults`.
 - `lease_seconds` — lease expiry for crash/stale-lease recovery.
 - `endless` — optional block with `enabled`, `model`, `models` (an optional
   rotation of alternate model ids, one per round), `fallback_model`, `repos`,
   `max_consecutive_failures`, `sleep_seconds`, `themes`,
   `snapshot_before_start`, `check_progress`, `max_rounds`. Repo entries and
   the endless block also accept `stall_seconds`, `stall_policy`/`stall_action`,
-  `stall_windows`, and `verify_timeout_seconds`; repo entries may additionally
-  override `model`, `branch`, `harness`, `verify_commands`, `verify`,
-  `commit_required`, `retries`, and `fallback_model` per round.
-  These settings and the endless-level overrides resolve repo entry > endless
+  `stall_windows`, `verify_timeout_seconds`, and `task_timeout_seconds`; repo
+  entries may additionally override `model`, `branch`, `harness`,
+  `verify_commands`, `verify`, `commit_required`, `retries`, and
+  `fallback_model` per round. `task_timeout_seconds` is `0`/unset to disable
+  and a positive number to arm the budget; an explicit null is off at that
+  tier. These settings and the endless-level overrides resolve repo entry > endless
   level > defaults for every endless round, and malformed values are
   configuration errors (exit `2` before any paid attempt). Programmatic
   `EndlessConfig` values are revalidated when each round resolves, including

@@ -92,6 +92,7 @@ class Task:
     stall_seconds: float | None = None
     stall_policy: str | None = None
     stall_windows: int | None = None
+    task_timeout_seconds: float | None = None
     lease_seconds: float | None = None
     verify_timeout_seconds: float | None = None
     state: TaskState = TaskState.PENDING
@@ -138,6 +139,7 @@ class Task:
             "stall_seconds": self.stall_seconds,
             "stall_policy": self.stall_policy,
             "stall_windows": self.stall_windows,
+            "task_timeout_seconds": self.task_timeout_seconds,
             "verify_timeout_seconds": self.verify_timeout_seconds,
             "lease_seconds": self.lease_seconds,
             "state": self.state.value,

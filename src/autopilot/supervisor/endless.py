@@ -26,6 +26,7 @@ from autopilot.core.models import Task
 from autopilot.core.registry import (
     EndlessConfig,
     RegistryDefaults,
+    _parse_task_timeout_seconds,
     parse_endless_models,
 )
 from .stall import parse_stall_policy
@@ -181,6 +182,7 @@ class EndlessRoundSpec:
     stall_policy: str | None
     stall_windows: int | None
     verify_timeout_seconds: float | None = None
+    task_timeout_seconds: float | None = None
     fallback_model: str | None = None
 
     def to_task(self) -> Task:
@@ -201,6 +203,7 @@ class EndlessRoundSpec:
             stall_policy=self.stall_policy,
             stall_windows=self.stall_windows,
             verify_timeout_seconds=self.verify_timeout_seconds,
+            task_timeout_seconds=self.task_timeout_seconds,
             extra={
                 "endless_round": self.round_number,
                 "endless_theme": self.theme_slug,
@@ -530,6 +533,19 @@ def resolve_round_spec(
         _repo_timeout(
             endless_verify_timeout, "endless: verify_timeout_seconds"
         )
+    endless_task_timeout = None
+    if "task_timeout_seconds" in endless_extra:
+        _parse_task_timeout_seconds(
+            endless_extra["task_timeout_seconds"],
+            "endless: task_timeout_seconds",
+        )
+        # An explicit null at the endless tier is the off switch here, not an
+        # unset value that falls through to defaults.
+        endless_task_timeout = (
+            0.0
+            if endless_extra["task_timeout_seconds"] is None
+            else endless_extra["task_timeout_seconds"]
+        )
     # Defense in depth for programmatic EndlessConfigs: endless-level model
     # and harness must be strings (or unset); silently stringifying a mapping
     # or list here would send the run to a bogus model/harness.
@@ -644,6 +660,28 @@ def resolve_round_spec(
         default_value=defaults.verify_timeout_seconds,
         coerce=_repo_timeout,
     )
+    # Per-task budget: an explicit repo-level null is off (0.0) so it
+    # beats endless/defaults; absent keys still fall through as usual.
+    repo_timeout_entry = dict(repo_entry)
+    if "task_timeout_seconds" in repo_timeout_entry:
+        _parse_task_timeout_seconds(
+            repo_timeout_entry["task_timeout_seconds"],
+            "endless: repo task_timeout_seconds",
+        )
+        repo_timeout_entry["task_timeout_seconds"] = (
+            0.0
+            if repo_timeout_entry["task_timeout_seconds"] is None
+            else repo_timeout_entry["task_timeout_seconds"]
+        )
+    task_timeout_seconds = _repo_setting(
+        repo_timeout_entry,
+        "task_timeout_seconds",
+        endless_value=endless_task_timeout,
+        default_value=defaults.task_timeout_seconds,
+        coerce=_parse_task_timeout_seconds,
+    )
+    if task_timeout_seconds is None:
+        task_timeout_seconds = 0.0
     fallback_model = _repo_setting(
         repo_entry,
         "fallback_model",
@@ -688,6 +726,7 @@ def resolve_round_spec(
         stall_policy=str(stall_policy) if stall_policy else None,
         stall_windows=stall_windows,
         verify_timeout_seconds=verify_timeout_seconds,
+        task_timeout_seconds=task_timeout_seconds,
         fallback_model=str(fallback_model) if fallback_model else None,
     )
 
