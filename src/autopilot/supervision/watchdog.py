@@ -577,7 +577,13 @@ class WatchdogHooks:
         pid_path = self.state_dir / PID_FILENAME
         pid_entry = read_pid_file(pid_path)
         if supervisor_leader_alive(pid_entry, self.state_dir):
-            self._log(f"fix no-op: supervisor alive pid={pid_entry.get('pid')}")
+            # The held leader lock can prove liveness without a PID entry (the
+            # supervisor exports the PID file only after acquiring the lock),
+            # so the entry may legitimately be missing here.
+            alive_pid = (
+                pid_entry.get("pid") if isinstance(pid_entry, Mapping) else None
+            )
+            self._log(f"fix no-op: supervisor alive pid={alive_pid}")
             return WatchdogReport(
                 action="none",
                 health=check.health,
@@ -585,11 +591,7 @@ class WatchdogHooks:
                 issues=check.issues,
                 detail="supervisor already running",
                 healthy=check.healthy,
-                pid=(
-                    int(pid_entry.get("pid"))
-                    if str(pid_entry.get("pid", "")).isdigit()
-                    else None
-                ),
+                pid=(int(alive_pid) if str(alive_pid).isdigit() else None),
             )
         if pid_entry is not None and not supervisor_leader_alive(
             pid_entry, self.state_dir

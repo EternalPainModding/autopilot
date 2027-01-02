@@ -254,6 +254,33 @@ class ProcessSafetyTests(unittest.TestCase):
                 child.kill()
                 child.wait(timeout=5)
 
+    def test_fix_noop_when_lock_held_and_pid_entry_missing(self):
+        # The supervisor exports its PID file only after acquiring the leader
+        # lock, so a fix() running in that window -- or after the PID file is
+        # deleted while the supervisor runs -- must report a clean no-op
+        # instead of crashing on the missing PID entry.
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            StateStore(state_dir).save(
+                {"status": "running", "running": True, "tasks": []}
+            )
+            lock = LeaderLock(state_dir)
+            self.assertTrue(lock.acquire())
+            try:
+                hooks = WatchdogHooks(state_dir, tasks_path=None)
+                report = hooks.fix()
+                self.assertEqual(report.action, "none")
+                self.assertEqual(report.detail, "supervisor already running")
+                self.assertIsNone(report.pid)
+                # check() agrees: the held lock is positive proof of a leader,
+                # so no leader-related issue may be reported.
+                check = hooks.check()
+                self.assertFalse(check.stopped)
+                self.assertNotIn("supervisor_not_running", check.issues)
+                self.assertNotIn("stale_supervisor_pid", check.issues)
+            finally:
+                lock.release()
+
     def test_orphan_process_group_is_cleaned_and_alerted(self):
         with tempfile.TemporaryDirectory() as tmp:
             state_dir = Path(tmp)
