@@ -57,7 +57,11 @@ def _commit(repo: Path, pre_snapshot: dict, task: Task) -> tuple[object, list[st
         pre_snapshot=pre_snapshot,
         state_dir=Path(tempfile.gettempdir()),
     )
-    tree = _git(repo, "ls-tree", "-r", "--name-only", "HEAD").split()
+    tree = [
+        part
+        for part in _git(repo, "ls-tree", "-r", "--name-only", "-z", "HEAD").split("\0")
+        if part
+    ]
     return result, tree, _git(repo, "status", "--porcelain")
 
 
@@ -196,6 +200,66 @@ class CommitOwnershipR23Tests(unittest.TestCase):
             self.assertEqual(result.reason, "no_task_changes_to_commit")
             self.assertNotIn("user_scratch.txt", tree)
             self.assertIn("A  user_scratch.txt", status)
+
+    def test_simultaneous_newline_ghosts(self):
+        # Two index entries with newlines must be told apart: the pre-existing
+        # staged-then-deleted entry survives (it is not the task's ghost) while
+        # the path the task staged and deleted is reset from the index. The
+        # index marker holds several paths, at least one with a newline, so a
+        # newline-joined marker would split both ghosts into fragments and
+        # reset the pre-existing one.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _workspace(tmp)
+            pre_ghost = "line\nname.txt"
+            task_ghost = "task\nother.txt"
+            real = "task\nreal.py"
+            (repo / pre_ghost).write_text("pre-existing staged ghost\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            snapshot = pre_task_snapshot(repo)
+            # The task deletes the pre-existing staged file's worktree copy but
+            # leaves its index entry, stages/deletes its own ghost (an index
+            # entry that was not in the pre-task index), and creates a real
+            # file. The pre-existing ghost is untouched by the task besides
+            # that absolute deletion, so it must stay in the index and not be
+            # treated as the task's ghost. The index marker holds several
+            # paths, at least one with a newline, so a newline-joined marker
+            # would split both ghosts into fragments and reset the
+            # pre-existing one.
+            (repo / pre_ghost).unlink()
+            # The task stages and deletes its own ghost (an index entry that was
+            # not in the pre-task index) and creates a real file, leaving the
+            # pre-existing ghost's index entry alone.
+            (repo / task_ghost).write_text("task ghost\n", encoding="utf-8")
+            _git(repo, "add", task_ghost)
+            (repo / task_ghost).unlink()
+            (repo / real).write_text("# agent\n", encoding="utf-8")
+            _git(repo, "add", real)
+            result, tree, _ = _commit(
+                repo,
+                snapshot,
+                Task(
+                    id="t1",
+                    title="do work",
+                    repo=".",
+                    prompt="x",
+                    commit_required=True,
+                    verify=False,
+                    branch="feat/task",
+                ),
+            )
+            self.assertTrue(result.created, result.reason)
+            self.assertIn(real, tree)
+            self.assertNotIn(pre_ghost, tree)
+            self.assertNotIn(task_ghost, tree)
+            # The pre-existing ghost stays in the index and the staged diff;
+            # the task-introduced ghost is reset.
+            index_paths = _git(repo, "ls-files", "-z").split("\0")
+            self.assertIn(pre_ghost, index_paths)
+            self.assertNotIn(task_ghost, index_paths)
+            self.assertIn(
+                pre_ghost,
+                _git(repo, "diff", "--cached", "--name-only", "-z").split("\0"),
+            )
 
     def test_newline_in_pre_existing_index_path_is_not_reset(self):
         # A pre-existing staged-then-deleted index entry whose name contains a
