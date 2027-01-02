@@ -28,6 +28,7 @@ from autopilot.cli.headless_summary import summarize_state_dir
 from autopilot.cli.main import ExitCode, main
 from autopilot.core.ledger import Ledger
 from autopilot.core.state import StateStore
+from autopilot.supervision.health import health_payload
 from autopilot.tui import (
     VIEW_ORDER,
     View,
@@ -336,6 +337,70 @@ class TuiParityTests(unittest.TestCase):
             )
             plain = render_view(View.STATUS, load_projection(state_dir))
             self.assertNotIn("endless_end_reason", plain)
+
+    def test_read_only_projections_show_tasks_stored_as_mapping(self):
+        # State.json normally stores a list, but sanitize_state accepts a
+        # mapping keyed by task id (older/hand-edited shape) and flattens it on
+        # the next write. Read-only projections dropped those tasks entirely,
+        # so the TUI said "No tasks yet" and the queue was empty.
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            (state_dir / "state.json").write_text(
+                json.dumps(
+                    {
+                        "repo": "r",
+                        "branch": "experimental",
+                        "mode": "batch",
+                        "status": "running",
+                        "running": True,
+                        # No current_task: the active task must be resolved
+                        # from the mapping, not just echoed from state.
+                        "tasks": {
+                            "t1": {
+                                "id": "t1",
+                                "state": "running",
+                                "attempts": 1,
+                                "title": "First",
+                            },
+                            "t2": {
+                                "id": "t2",
+                                "state": "pending",
+                                "attempts": 0,
+                                "title": "Second",
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # A live leader makes the health projection unambiguous.
+            (state_dir / "supervisor.pid").write_text(str(os.getpid()), encoding="utf-8")
+            summary = summarize_state_dir(state_dir)
+            self.assertEqual(summary["status"], "running")
+            self.assertEqual(summary["current_task"], "t1")
+            self.assertEqual(
+                [(t["id"], t["state"], t["title"]) for t in summary["tasks"]],
+                [("t1", "running", "First"), ("t2", "pending", "Second")],
+            )
+            projection = load_projection(state_dir)
+            self.assertEqual(
+                [(t["id"], t["state"]) for t in projection.tasks],
+                [("t1", "running"), ("t2", "pending")],
+            )
+            self.assertIn("First", render_view(View.QUEUE, projection))
+            payload = health_payload(state_dir)
+            self.assertEqual(payload["status"], "running")
+            self.assertEqual(payload["issues"], [])
+            self.assertTrue(payload["supervisor"]["leader_alive"])
+            # The projection resolves the same active task from the mapping.
+            self.assertEqual(load_projection(state_dir).current_task, "t1")
+            # After a STOP the sentinel wins over stale "running" rows, in
+            # both projections, even when the tasks were stored as a mapping.
+            apply_stop(state_dir, "operator pause")
+            self.assertIsNone(load_projection(state_dir).current_task)
+            self.assertIsNone(
+                summarize_state_dir(state_dir)["current_task"]
+            )
 
     def test_restart_stalled_parity_after_control(self):
         with tempfile.TemporaryDirectory() as tmp:

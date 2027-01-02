@@ -68,6 +68,65 @@ def _coerce_float(value: Any) -> float | None:
     return number
 
 
+def current_task_id(
+    state: Mapping[str, Any] | None,
+    *,
+    stop_requested: bool = False,
+) -> str | None:
+    """Return the task a projection should show as current.
+
+    Uses the explicit ``current_task`` when present (it is authoritative), and
+    otherwise falls back to the first active task while a run is live. After a
+    STOP the sentinel is authoritative even if task rows still say "running"
+    until the loop observes it, so callers get an explicit null instead of a
+    stale id.
+    """
+    if not isinstance(state, Mapping):
+        return None
+    explicit = str(state.get("current_task") or "")
+    if explicit:
+        return explicit
+    if stop_requested:
+        return None
+    for entry in task_entries(state):
+        if not isinstance(entry, Mapping):
+            continue
+        if str(entry.get("state") or "") not in _ACTIVE_STATES:
+            continue
+        task_id = str(entry.get("id") or "")
+        if task_id:
+            return task_id
+    return None
+
+
+def task_entries(state: Mapping[str, Any] | None) -> list[Any]:
+    """Return task entries from a state document as a list, without writing.
+
+    ``tasks.json`` conventionally stores ``tasks`` as a list, but
+    ``sanitize_state`` also accepts a mapping keyed by task id (older or
+    hand-edited shape) and flattens it on the next write. Read-only
+    projections flatten that shape too so the queue and summaries never hide
+    valid tasks behind the mapping representation. This is shape-only: states,
+    attempts, and leases are left untouched for callers to interpret, and no
+    files are modified.
+    """
+    if not isinstance(state, Mapping):
+        return []
+    raw = state.get("tasks")
+    if isinstance(raw, Mapping):
+        entries: list[Any] = []
+        for key, value in raw.items():
+            if not isinstance(value, Mapping):
+                continue
+            entry = dict(value)
+            entry.setdefault("id", str(key))
+            entries.append(entry)
+        return entries
+    if isinstance(raw, list):
+        return list(raw)
+    return []
+
+
 def sanitize_state(
     state: Mapping[str, Any] | None,
     *,
@@ -353,8 +412,8 @@ def stall_status(
     state_task: str | None = None
     if stop_reason.startswith("stall:"):
         state_task = stop_reason.split(":", 1)[1].strip() or None
-    tasks = state.get("tasks")
-    if isinstance(tasks, list):
+    tasks = task_entries(state)
+    if tasks:
         for entry in tasks:
             if not isinstance(entry, Mapping):
                 continue
@@ -456,12 +515,11 @@ def health_snapshot(
     if state.get("current_task"):
         active_task = str(state["current_task"])
     else:
-        tasks = state.get("tasks")
-        if isinstance(tasks, list):
-            for entry in tasks:
-                if isinstance(entry, Mapping) and str(entry.get("state", "")) in _ACTIVE_STATES:
-                    active_task = str(entry.get("id") or "")
-                    break
+        tasks: list[Any] = []
+        for entry in task_entries(state):
+            if isinstance(entry, Mapping) and str(entry.get("state", "")) in _ACTIVE_STATES:
+                active_task = str(entry.get("id") or "")
+                break
     if stop_requested:
         found.append("stop_active")
         status = "stopped"

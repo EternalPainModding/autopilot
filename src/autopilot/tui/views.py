@@ -21,7 +21,13 @@ from pathlib import Path
 from typing import Any
 
 from autopilot.core.ledger import Ledger, cost_summary, scrub
-from autopilot.core.state import StateStore, health_snapshot, stall_status
+from autopilot.core.state import (
+    StateStore,
+    current_task_id,
+    health_snapshot,
+    stall_status,
+    task_entries,
+)
 from .config import load_tui_config
 from .keymap import KEYMAP, VIEW_LABELS, VIEW_ORDER, View
 from .theme import ascii_enabled, high_contrast_enabled, monochrome_enabled
@@ -884,10 +890,8 @@ def load_projection(
     ascii_mode = ascii_enabled(
         env, configured=bool(tui_options.get("ascii", False))
     )
-    raw_tasks = state.get("tasks")
-    tasks: list[dict[str, Any]] = []
-    if isinstance(raw_tasks, list):
-        tasks = [scrub(t) for t in raw_tasks if isinstance(t, dict)]
+    raw_tasks = task_entries(state)
+    tasks: list[dict[str, Any]] = [scrub(t) for t in raw_tasks if isinstance(t, dict)]
     raw_providers = state.get("providers")
     providers = _safe_rows(raw_providers)
     if not providers:
@@ -957,8 +961,8 @@ def load_projection(
         running=running,
         stop_requested=stop_requested,
         stop_reason=stop_reason,
-        current_task=(
-            str(state["current_task"]) if state.get("current_task") else None
+        current_task=current_task_id(
+            state, stop_requested=stop_requested
         ),
         stop_after=(
             str(state["stop_after"]) if state.get("stop_after") is not None else None

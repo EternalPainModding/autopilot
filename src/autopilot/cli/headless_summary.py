@@ -13,7 +13,13 @@ from pathlib import Path
 from typing import Any
 
 from autopilot.core.ledger import Ledger, cost_summary, scrub
-from autopilot.core.state import StateStore, health_snapshot, stall_status
+from autopilot.core.state import (
+    StateStore,
+    current_task_id,
+    health_snapshot,
+    stall_status,
+    task_entries,
+)
 
 _ACTIVE = frozenset({"claimed", "running", "verifying"})
 _TERMINAL = frozenset(
@@ -61,8 +67,8 @@ def summarize_state_dir(state_dir: Path) -> dict[str, Any]:
     store = StateStore(state_dir)
     state = store.read_state()
     events = [scrub(event) for event in Ledger(store.ledger_path).read_all()]
-    raw_tasks = state.get("tasks")
-    tasks = [scrub(t) for t in raw_tasks if isinstance(t, dict)] if isinstance(raw_tasks, list) else []
+    raw_tasks = task_entries(state)
+    tasks = [scrub(t) for t in raw_tasks if isinstance(t, dict)]
     providers = _rows(state.get("providers"))
     if not providers:
         seen: set[str] = set()
@@ -134,8 +140,8 @@ def summarize_state_dir(state_dir: Path) -> dict[str, Any]:
         "supervisor_status": raw_status or "idle",
         "stop_requested": stop_requested,
         "stop_reason": stop_reason,
-        "current_task": (
-            str(state["current_task"]) if state.get("current_task") else None
+        "current_task": current_task_id(
+            state, stop_requested=stop_requested
         ),
         "stop_after": (
             str(state["stop_after"]) if state.get("stop_after") is not None else None

@@ -32,6 +32,16 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
   index while HEAD still contained it. The commit now records the rename's
   source when the destination is task-owned; an untouched pre-existing staged
   rename still stays out of the task commit.
+- **Read-only projections show tasks stored as a mapping:** sanitized state
+  accepts a `tasks` mapping keyed by task id (and flattens it on the next
+  write), but TUI/headless/health read-only projections read only list-shaped
+  tasks and hid them, showing an empty queue ("No tasks yet") on an otherwise
+  active run. Projections now flatten that shape through a shared
+  helper, so queue rows, summaries, and health active-task detection stay
+  consistent with what a state save would persist; the current task is
+  resolved from the mapping when `current_task` is absent, while an explicit
+  STOP sentinel still forces it to null so a stale "running" row never leaks
+  after a pause.
 - **Retry reports unknown task ids accurately:** `autopilot retry --task <id>`
   now says `retry refused: task <id> not found in state` when the id is
   absent, instead of the misleading generic "no blocked or failed tasks to
@@ -48,7 +58,8 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
   endless-phase rendering, single-file fingerprint exclusion, the index-only
   phantom commit case, staged-rename commits (task renames, untouched
   pre-existing renames, edited pre-existing destinations), watchdog
-  rebuilding a quarantined state from the ledger, and targeted `retry` of an
+  rebuilding a quarantined state from the ledger, read-only projections
+  showing tasks stored as a mapping, and targeted `retry` of an
   unknown id (clear refusal, no state/ledger mutation) plus a known `done`
   task's state-specific refusal.
 

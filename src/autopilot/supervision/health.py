@@ -24,7 +24,7 @@ from typing import Any, Mapping
 from autopilot.core.errors import ConfigError
 from autopilot.core.ledger import Ledger, cost_summary, scrub
 from autopilot.core.process import PID_FILENAME, pid_entry_alive, read_pid_file
-from autopilot.core.state import StateStore, health_snapshot
+from autopilot.core.state import StateStore, health_snapshot, task_entries
 from .config import (
     DEFAULT_HEALTH_HOST,
     DEFAULT_HEALTH_PORT,
@@ -150,8 +150,7 @@ def health_payload(
         active = any(
             isinstance(task, Mapping)
             and str(task.get("state", "")) in _ACTIVE
-            for task in (current_state.get("tasks") or [])
-            if isinstance(current_state.get("tasks"), list)
+            for task in task_entries(current_state)
         )
         if current_state.get("running") or active:
             found.append("supervisor_not_running")
