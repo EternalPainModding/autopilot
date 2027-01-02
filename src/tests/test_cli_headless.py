@@ -332,5 +332,97 @@ class CliHeadlessTests(unittest.TestCase):
             self.assertEqual(state["tasks"][0]["state"], "done")
 
 
+def _write_endless_registry(
+    path: Path, *, models: str, fallback_model: str = "endless-fb"
+) -> None:
+    """Write a minimal endless-only registry for a dry-run.
+
+    ``models``/``fallback_model`` are YAML fragments so malformed variants
+    (int, mapping, list with empties) can be tested verbatim.
+    """
+    path.write_text(
+        "version: 2\n"
+        "defaults:\n"
+        "  repo: src/tests/fixtures/demo-repo\n"
+        "  branch: experimental\n"
+        "  model: provider-a/model-a\n"
+        "  harness: stub\n"
+        "  fallback_model: defaults-fb\n"
+        "endless:\n"
+        "  enabled: true\n"
+        "  model: base-m\n"
+        f"  fallback_model: {fallback_model}\n"
+        f"  models: {models}\n"
+        "  repos:\n"
+        "    - repo: src/tests/fixtures/demo-repo\n"
+        "  themes:\n"
+        "    - endless test theme\n"
+        "tasks: []\n",
+        encoding="utf-8",
+    )
+
+
+class EndlessModelsCliTests(unittest.TestCase):
+    def test_valid_endless_models_and_fallback_dry_run_exit_0(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tasks = Path(tmp) / "tasks.yaml"
+            _write_endless_registry(tasks, models="[m1, m2]")
+            code, out, err = _run_cli(
+                [
+                    "run",
+                    "--dry-run",
+                    "--tasks",
+                    str(tasks),
+                    "--state-dir",
+                    str(Path(tmp) / "state"),
+                ],
+                str(Path(tmp) / "state"),
+            )
+            self.assertEqual(code, int(ExitCode.OK), err)
+            self.assertIn("endless=enabled", out)
+
+    def test_malformed_endless_models_exit_2(self):
+        for models in ("[123]", '{"a": 1}', "5", "[1, 'two']", '["ok", ""]'):
+            with self.subTest(models=models):
+                with tempfile.TemporaryDirectory() as tmp:
+                    tasks = Path(tmp) / "tasks.yaml"
+                    _write_endless_registry(tasks, models=models)
+                    code, _out, err = _run_cli(
+                        [
+                            "run",
+                            "--dry-run",
+                            "--tasks",
+                            str(tasks),
+                            "--state-dir",
+                            str(Path(tmp) / "state"),
+                        ],
+                        str(Path(tmp) / "state"),
+                    )
+                    self.assertEqual(code, int(ExitCode.CONFIG_ERROR), err)
+                    self.assertIn("models", err)
+
+    def test_malformed_endless_fallback_model_exit_2(self):
+        for fallback in ("123", "true", '{"a": 1}', "[1]"):
+            with self.subTest(fallback=fallback):
+                with tempfile.TemporaryDirectory() as tmp:
+                    tasks = Path(tmp) / "tasks.yaml"
+                    _write_endless_registry(
+                        tasks, models="[m1, m2]", fallback_model=fallback
+                    )
+                    code, _out, err = _run_cli(
+                        [
+                            "run",
+                            "--dry-run",
+                            "--tasks",
+                            str(tasks),
+                            "--state-dir",
+                            str(Path(tmp) / "state"),
+                        ],
+                        str(Path(tmp) / "state"),
+                    )
+                    self.assertEqual(code, int(ExitCode.CONFIG_ERROR), err)
+                    self.assertIn("fallback_model", err)
+
+
 if __name__ == "__main__":
     unittest.main()

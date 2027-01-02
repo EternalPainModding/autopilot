@@ -63,7 +63,10 @@ if not sys.path or sys.path[0] != _SRC:
 
 from autopilot.core.errors import ConfigError
 from autopilot.core.queue import Queue
-from autopilot.core.registry import parse_registry_mapping
+from autopilot.core.registry import (
+    EndlessConfig,
+    parse_registry_mapping,
+)
 from autopilot.supervisor.endless import resolve_round_spec
 
 _WEIRD_VALUES = [
@@ -835,6 +838,124 @@ class EndlessLevelTextValidationTests(unittest.TestCase):
             _endless_registry(themes=[{"slug": "dark", "model": "provider-x/x"}])
         )
         self.assertEqual(spec.model, "provider-x/x")
+
+
+class EndlessModelRotationAndFallbackTests(unittest.TestCase):
+    """Round 14: endless-level ``models`` and ``fallback_model`` were dropped.
+
+    ``resolve_round_spec`` read ``extra["models"]`` with ``str()`` coercion (so
+    a number entry became a bogus model id, and a mapping/number was silently
+    ignored in favor of the base model) and never consulted
+    ``extra["fallback_model"]`` at all, so an endless-level fallback quietly
+    used defaults. Parsing now validates and normalizes both, and
+    ``resolve_round_spec`` revalidates programmatic configs; empty/None lists
+    fall back to the base model.
+    """
+
+    def _endless(self, **endless_extra):
+        data = _endless_registry()
+        data["endless"].update(endless_extra)
+        return data
+
+    def test_endless_models_rotate_and_fallback_overrides_defaults(self):
+        data = self._endless(
+            model="base-m",
+            fallback_model="endless-fb",
+            models=["m1", "m2"],
+        )
+        seen = []
+        for round_number in (1, 2, 3):
+            _, spec = _resolve(
+                data,
+                round_number=round_number,
+                defaults={"fallback_model": "defaults-fb"},
+            )
+            seen.append(spec.model)
+            self.assertEqual(spec.fallback_model, "endless-fb")
+        self.assertEqual(seen, ["m1", "m2", "m1"])
+
+    def test_endless_models_string_is_one_entry(self):
+        _, spec = _resolve(
+            self._endless(model="base-m", fallback_model="endless-fb", models=" m1 ")
+        )
+        self.assertEqual(spec.model, "m1")
+        self.assertEqual(spec.fallback_model, "endless-fb")
+
+    def test_endless_models_empty_falls_back_to_base_model(self):
+        for models in ([], ""):
+            with self.subTest(models=repr(models)):
+                _, spec = _resolve(
+                    self._endless(model="base-m", models=models),
+                    defaults={"fallback_model": "defaults-fb"},
+                )
+                self.assertEqual(spec.model, "base-m")
+
+    def test_endless_models_malformed_rejected_at_parse(self):
+        cases = (
+            [123],
+            {"a": 1},
+            5,
+            [1, "two"],
+            ["ok", ""],
+            ["ok", "   "],
+        )
+        for bad in cases:
+            with self.subTest(bad=repr(bad)):
+                with self.assertRaises(ConfigError):
+                    _resolve(self._endless(model="base-m", models=bad))
+
+    def test_endless_fallback_model_malformed_rejected_at_parse(self):
+        for bad in (123, True, {"a": 1}, [1]):
+            with self.subTest(bad=repr(bad)):
+                with self.assertRaises(ConfigError):
+                    _resolve(self._endless(model="base-m", fallback_model=bad))
+
+    def test_endless_fallback_null_falls_through_to_defaults(self):
+        _, spec = _resolve(
+            self._endless(model="base-m", fallback_model=None),
+            defaults={"fallback_model": "defaults-fb"},
+        )
+        self.assertEqual(spec.fallback_model, "defaults-fb")
+
+    def test_repo_model_and_fallback_beat_endless_levels(self):
+        data = self._endless(
+            model="base-m",
+            fallback_model="endless-fb",
+            models=["m1", "m2"],
+            repos=[{"repo": ".", "model": "repo-m", "fallback_model": "repo-fb"}],
+        )
+        _, spec = _resolve(
+            data, defaults={"fallback_model": "defaults-fb"}
+        )
+        self.assertEqual(spec.model, "repo-m")
+        self.assertEqual(spec.fallback_model, "repo-fb")
+
+    def test_programmatic_endless_models_malformed_fail_closed(self):
+        base = EndlessConfig(
+            enabled=True,
+            model="base-m",
+            repos=({"repo": "."},),
+            extra={"fallback_model": "endless-fb"},
+        )
+        for bad in ([123], {"a": 1}, 5, ["ok", ""]):
+            with self.subTest(bad=repr(bad)):
+                with tempfile.TemporaryDirectory() as tmp:
+                    with self.assertRaises(ConfigError):
+                        resolve_round_spec(
+                            replace(base, extra={"models": bad}),
+                            round_number=1,
+                            state_dir=Path(tmp),
+                        )
+        good = replace(
+            base,
+            extra={"fallback_model": "endless-fb", "models": ("p1", "p2")},
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = resolve_round_spec(
+                good, round_number=2, state_dir=Path(tmp)
+            )
+        self.assertEqual(spec.model, "p2")
+        self.assertEqual(spec.fallback_model, "endless-fb")
 
 
 if __name__ == "__main__":

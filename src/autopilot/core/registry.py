@@ -375,6 +375,39 @@ def _endless_repo_text(value: Any, field_name: str) -> str | None:
     return value.strip() or None
 
 
+def parse_endless_models(
+    value: Any, field_name: str = "endless: models"
+) -> tuple[str, ...] | None:
+    """Normalize an endless-level ordered model list.
+
+    A plain string is a single-model list (consistent with the other endless
+    collections); ``None``/empty means "unset" and falls back to the endless
+    base model. Non-string entries and non-text containers are configuration
+    errors: silently stringifying a number/mapping would send a round to a
+    bogus model id instead of failing closed.
+    """
+    if value is None:
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        return (text,)
+    if not isinstance(value, (list, tuple)):
+        raise ConfigError(f"{field_name} must be a string or list of strings")
+    models: list[str] = []
+    for index, entry in enumerate(value):
+        if not isinstance(entry, str):
+            raise ConfigError(f"{field_name} entry {index} must be a string")
+        text = entry.strip()
+        if not text:
+            raise ConfigError(
+                f"{field_name} entry {index} must be a non-empty string"
+            )
+        models.append(text)
+    return tuple(models)
+
+
 def _parse_defaults(raw: Any) -> RegistryDefaults:
     if raw is None:
         raw = {}
@@ -808,6 +841,26 @@ def _parse_endless(raw: Any) -> EndlessConfig:
         _as_optional_int(
             extra["stall_windows"], "endless: stall_windows", minimum=1
         )
+    # Endless-level ``models`` is a rotation of model ids; normalize/validate it
+    # here so malformed entries fail closed instead of being stringified or
+    # silently ignored by resolve_round_spec. Explicit null/empty is unset.
+    if "models" in raw:
+        models = parse_endless_models(raw.get("models"), "endless: models")
+        if models is None:
+            extra.pop("models", None)
+        else:
+            extra["models"] = models
+    # The endless block also accepts a fallback_model override (documented in
+    # PRODUCT_QUICKSTART as repo > endless > defaults, and present in the
+    # shipped endless config); without this it was parked in extra and ignored.
+    if "fallback_model" in raw:
+        fallback = _endless_repo_text(
+            raw.get("fallback_model"), "endless: fallback_model"
+        )
+        if fallback is None:
+            extra.pop("fallback_model", None)
+        else:
+            extra["fallback_model"] = fallback
     if enabled and not model:
         raise ConfigError("endless: 'model' is required when enabled")
     return EndlessConfig(

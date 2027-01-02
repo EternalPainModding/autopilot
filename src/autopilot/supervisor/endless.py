@@ -23,7 +23,11 @@ from typing import Any, Callable, Mapping, Sequence
 from autopilot.core.errors import ConfigError
 from autopilot.core.ledger import redact_text
 from autopilot.core.models import Task
-from autopilot.core.registry import EndlessConfig, RegistryDefaults
+from autopilot.core.registry import (
+    EndlessConfig,
+    RegistryDefaults,
+    parse_endless_models,
+)
 from .stall import parse_stall_policy
 
 _DEFAULT_THEMES: tuple[tuple[str, str], ...] = (
@@ -412,12 +416,12 @@ def _parse_endless_retries(value: Any, field_name: str) -> int:
 
 
 def _model_for(
-    endless: EndlessConfig,
     repo_entry: Mapping[str, Any],
     theme_entry: Any,
     round_number: int,
     *,
     endless_model: str | None,
+    endless_models: tuple[str, ...] | None,
 ) -> str | None:
     if isinstance(theme_entry, Mapping) and theme_entry.get("model"):
         value = theme_entry["model"]
@@ -430,13 +434,26 @@ def _model_for(
         value = str(repo_entry["model"]).strip()
         if value:
             return value
-    models = endless.extra.get("models")
-    if isinstance(models, (list, tuple)) and models:
-        candidate = models[(round_number - 1) % len(models)]
-        value = str(candidate).strip() if candidate is not None else ""
-        if value:
-            return value
+    if endless_models:
+        # Programmatic configs are normalized by resolve_round_spec; parsed
+        # configs already have them validated, so this loop is a last-resort
+        # defense against an extra that bypassed parsing.
+        for index, candidate in enumerate(endless_models):
+            if not isinstance(candidate, str) or not candidate.strip():
+                raise ConfigError(
+                    f"endless: models entry {index} must be a non-empty string"
+                )
+        candidate = endless_models[(round_number - 1) % len(endless_models)]
+        if candidate.strip():
+            return candidate.strip()
     return endless_model
+
+
+def _resolve_endless_models(endless: EndlessConfig) -> tuple[str, ...] | None:
+    """Validate/read the endless-level model rotation from parsed config."""
+    if "models" not in endless.extra:
+        return None
+    return parse_endless_models(endless.extra["models"], "endless: models")
 
 
 def resolve_round_spec(
@@ -482,6 +499,7 @@ def resolve_round_spec(
     repo_path = Path(repo_raw).expanduser()
     repo_str = str(repo_path)
     label = str(repo_entry.get("label") or repo_path.name or repo_str)
+    endless_models = _resolve_endless_models(endless)
     theme_entry = (
         endless.themes[(round_number - 1) % len(endless.themes)]
         if endless.themes
@@ -489,11 +507,11 @@ def resolve_round_spec(
     )
     theme_slug, theme_text = _theme_for(endless, repo_entry, round_number)
     model = _model_for(
-        endless,
         repo_entry,
         theme_entry,
         round_number,
         endless_model=endless_model,
+        endless_models=endless_models,
     )
     branch = _repo_setting(
         repo_entry,
@@ -574,7 +592,7 @@ def resolve_round_spec(
     fallback_model = _repo_setting(
         repo_entry,
         "fallback_model",
-        endless_value=None,
+        endless_value=endless_extra.get("fallback_model"),
         default_value=defaults.fallback_model,
         coerce=_repo_optional_text,
     )
