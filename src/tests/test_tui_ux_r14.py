@@ -453,6 +453,22 @@ class TuiUxR14FontCompatibilityTests(unittest.TestCase):
                 ).ascii_mode
             )
 
+    def test_ascii_translation_remaps_style_spans_for_expanded_glyphs(self):
+        if not HAS_TEXTUAL:
+            self.skipTest("textual is not installed")
+        from textual.content import Content
+
+        from autopilot.tui.render import _translate_ascii
+
+        # "…" expands to "...", so the red span over "a…" covers the
+        # expanded 0-4 range and the green span over "bc" starts at 4.
+        content = Content("a…bc").stylize("red", 0, 2).stylize("green", 2, 4)
+        rebuilt = _translate_ascii(content)
+        self.assertEqual(rebuilt.plain, "a...bc")
+        styles = {str(span.style): (span.start, span.end) for span in rebuilt.spans}
+        self.assertEqual(styles["red"], (0, 4))
+        self.assertEqual(styles["green"], (4, 6))
+
     def test_ascii_mode_table_rules_and_content_spans(self):
         if not HAS_TEXTUAL:
             self.skipTest("textual is not installed")

@@ -123,21 +123,23 @@ def _translate_ascii(content: Content) -> Content:
     if all(ord(char) < 128 for char in plain):
         return content
     out: list[str] = []
-    offsets: list[int] = []
+    # Map every original offset, including span end positions, to the offset
+    # in the translated text. Glyph replacements can expand (e.g. "..." for
+    # "…"), so original positions must not be reused directly.
+    translated_offsets = [0]
     length = 0
     for char in plain:
-        offsets.append(length)
         replacement = _ASCII_GLYPHS.get(char, char)
         out.append(replacement)
         length += len(replacement)
-    offsets.append(length)
+        translated_offsets.append(length)
     translated = "".join(out)
     if translated == plain:
         return content
     rebuilt = Content(translated)
     for span in content.spans:
-        start = offsets[span.start]
-        end = offsets[span.end]
+        start = translated_offsets[span.start]
+        end = translated_offsets[span.end]
         if span.style and end > start:
             rebuilt = rebuilt.stylize(span.style, start, end)
     return rebuilt
