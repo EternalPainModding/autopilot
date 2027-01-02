@@ -10,6 +10,7 @@ supervisor modules only; no provider/TUI/legacy imports.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -56,6 +57,21 @@ _SLUG_RE = re.compile(r"[^a-z0-9]+")
 def _slug(value: Any) -> str:
     text = _SLUG_RE.sub("-", str(value or "").lower()).strip("-")
     return text or "round"
+
+
+def _bounded_theme_slug(slug: str, text: str, *, limit: int = 80) -> str:
+    """Bound prompt-derived slugs while keeping them stable and unique.
+
+    An endless theme is often a full prompt (hundreds or thousands of
+    characters).  The slug feeds the task title, ledger/memory headings and
+    snapshots, so cap it and append a short digest of the original text.
+    Short slugs (explicit names or short themes) are returned unchanged.
+    """
+    if len(slug) <= limit:
+        return slug
+    digest = hashlib.sha1(text.encode("utf-8", "surrogatepass")).hexdigest()[:8]
+    keep = max(1, limit - len(digest) - 1)
+    return f"{slug[:keep].rstrip('-')}-{digest}"
 
 
 def _utc_now() -> str:
@@ -387,17 +403,17 @@ def _theme_for(
                 or slug
                 or "endless theme"
             )
-            return _slug(slug or text), str(text)
-        return _slug(entry), str(entry)
+            return _bounded_theme_slug(_slug(slug or text), str(text)), str(text)
+        return _bounded_theme_slug(_slug(entry), str(entry)), str(entry)
     repo_theme = repo_entry.get("theme") or repo_entry.get("theme_prompt")
     if repo_theme is not None:
         if isinstance(repo_theme, Mapping):
             slug = repo_theme.get("slug") or repo_theme.get("name") or repo_theme.get("id")
             text = repo_theme.get("prompt") or repo_theme.get("text") or slug
-            return _slug(slug or text), str(text)
-        return _slug(repo_theme), str(repo_theme)
+            return _bounded_theme_slug(_slug(slug or text), str(text)), str(text)
+        return _bounded_theme_slug(_slug(repo_theme), str(repo_theme)), str(repo_theme)
     slug, text = _DEFAULT_THEMES[(round_number - 1) % len(_DEFAULT_THEMES)]
-    return slug, text
+    return _bounded_theme_slug(slug, text), text
 
 
 def _parse_endless_stall_seconds(

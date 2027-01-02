@@ -778,5 +778,71 @@ class EndlessPhaseTests(unittest.TestCase):
             self.assertNotIn("endless_snapshot", kinds)
 
 
+class EndlessLongThemeSlugTests(unittest.TestCase):
+    def test_long_theme_slug_bounded_prompt_full_and_stable(self):
+        long_a = "fix " + ("padding " * 400) + "alpha-tail-unique"
+        long_b = "fix " + ("padding " * 400) + "beta-tail-unique"
+        # The themes share a very long prefix so only the digest can keep the
+        # slugs distinct; both must stay bounded instead of slugging the prompt.
+        self.assertEqual(long_a[:300], long_b[:300])
+
+        def run(root: Path):
+            repo = root / "repo"
+            repo.mkdir()
+            _sup, report, _queue, store, ledger, records, _reg = _run_endless(
+                root,
+                repos=[str(repo)],
+                behavior=lambda task, workspace: True,
+                max_rounds=2,
+                themes=[long_a, long_b],
+                state_dir=root / "state",
+            )
+            self.assertEqual(report.outcome, RunOutcome.COMPLETED)
+            return records, store, ledger
+
+        with tempfile.TemporaryDirectory() as tmp1, tempfile.TemporaryDirectory() as tmp2:
+            records1, store1, ledger1 = run(Path(tmp1))
+            records2, _store2, _ledger2 = run(Path(tmp2))
+
+            self.assertEqual(
+                [task.id for task in records1],
+                ["endless-0001", "endless-0002"],
+            )
+            slugs = [task.extra["endless_theme"] for task in records1]
+            self.assertNotEqual(slugs[0], slugs[1])
+            for task, theme in zip(records1, (long_a, long_b)):
+                slug = task.extra["endless_theme"]
+                self.assertLessEqual(len(slug), 80)
+                self.assertEqual(
+                    task.title,
+                    f"Endless round {int(task.id.rsplit('-', 1)[1])}: {slug}",
+                )
+                self.assertLessEqual(len(task.title), 18 + 80)
+                # The full theme text still drives the prompt; only the slug
+                # (title/ledger/memory identifier) is bounded.
+                self.assertIn(theme, task.prompt)
+                self.assertNotIn(theme, task.title)
+
+            # Slugs are deterministic across runs.
+            self.assertEqual(slugs, [t.extra["endless_theme"] for t in records2])
+            self.assertEqual(
+                [t.title for t in records1], [t.title for t in records2]
+            )
+
+            # Neither the ledger nor the round memory embeds the full prompt.
+            ledger_text = "".join(
+                json.dumps(event, sort_keys=True) for event in ledger1.read_all()
+            )
+            self.assertNotIn(long_a, ledger_text)
+            self.assertNotIn(long_b, ledger_text)
+            memory = (store1.state_dir / "endless-memory.md").read_text(
+                encoding="utf-8"
+            )
+            self.assertNotIn(long_a, memory)
+            self.assertNotIn(long_b, memory)
+            self.assertIn(f"Round 1 ({slugs[0]})", memory)
+            self.assertIn(f"Round 2 ({slugs[1]})", memory)
+
+
 if __name__ == "__main__":
     unittest.main()

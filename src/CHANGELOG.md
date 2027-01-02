@@ -171,6 +171,17 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
   files. Covered by
   `src/tests/test_stall_detection.py::WorkspaceFingerprintTests`
   (`test_edits_beyond_five_thousand_files_are_detected`).
+- **Endless round titles/memory headings carried the full theme prompt:** a
+  plain-string endless theme (full prompt text) was slugified verbatim, so a
+  long theme produced a 2,000-character `Endless round N: ...` title, memory
+  heading, and ledger/snapshot slug. The theme text still drives the prompt,
+  but prompt-derived slugs are now capped at 80 characters with an 8-hex digest
+  of the original text, so slugs stay stable and unique while short/explicit
+  slugs are unchanged. Covered by
+  `src/tests/test_endless_phase.py::EndlessLongThemeSlugTests`
+  (bounded title/slug, full prompt preserved, cross-run stability,
+  prefix-sharing uniqueness, no prompt text in ledger/memory).
+
 ### TUI
 
 - **Free-form text is terminal-safe and layout-stable:** queue, ledger,
