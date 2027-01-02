@@ -327,6 +327,48 @@ def _repo_setting(
     return resolve_tier(0)
 
 
+def _resolve_stall_policy(
+    repo_entry: Mapping[str, Any],
+    endless_extra: Mapping[str, Any],
+    default_value: Any,
+) -> str | None:
+    """Resolve the round stall policy with programmatic-input validation.
+
+    The YAML parser rejects booleans/numbers/containers and unknown policy
+    names at load time and normalizes blank text to unset. A programmatic
+    ``EndlessConfig`` must not bypass that: ``None`` and blank strings are the
+    documented unset sentinel and fall through (repo entry > endless level >
+    defaults), while every other non-string or unknown name is a ConfigError
+    instead of silently selecting a lower-precedence policy or letting
+    ``parse_stall_policy`` substitute its ``stop_process_group`` default.
+    """
+
+    def coerce(value: Any, field_name: str) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ConfigError(
+                f"endless: {field_name} must be a string naming a stall policy"
+            )
+        text = value.strip()
+        if not text:
+            return None
+        parse_stall_policy(text)
+        return text
+
+    for source_name, source in (
+        ("repo entry", repo_entry),
+        ("endless level", endless_extra),
+    ):
+        for key in ("stall_policy", "stall_action"):
+            if key not in source:
+                continue
+            value = coerce(source[key], f"endless: {source_name} {key}")
+            if value is not None:
+                return value
+    return coerce(default_value, "endless default stall_policy")
+
+
 def _theme_for(
     endless: EndlessConfig, repo_entry: Mapping[str, Any], round_number: int
 ) -> tuple[str, str]:
@@ -566,15 +608,9 @@ def resolve_round_spec(
         default_value=defaults.stall_seconds,
         coerce=_parse_endless_stall_seconds,
     )
-    stall_policy = (
-        repo_entry.get("stall_policy")
-        or repo_entry.get("stall_action")
-        or endless_extra.get("stall_policy")
-        or endless_extra.get("stall_action")
-        or defaults.stall_policy
+    stall_policy = _resolve_stall_policy(
+        repo_entry, endless_extra, defaults.stall_policy
     )
-    if stall_policy:
-        parse_stall_policy(stall_policy)
     stall_windows = _repo_setting(
         repo_entry,
         "stall_windows",

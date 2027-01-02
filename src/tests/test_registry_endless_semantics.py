@@ -538,6 +538,109 @@ class EndlessRepoPolicyValidationTests(unittest.TestCase):
                         )
 
 
+class EndlessProgrammaticStallPolicyTests(unittest.TestCase):
+    """Programmatic stall policy values must match YAML load-time validation.
+
+    ``resolve_round_spec`` reads repo-entry and ``EndlessConfig.extra`` stall
+    values without the normalization the YAML parser applies. Round 18 closed
+    that bypass: ``None``/blank text is the unset sentinel and falls through
+    repo entry > endless level > defaults, while numbers, booleans, containers,
+    and unknown names are ConfigError instead of silently selecting a lower
+    tier or letting ``parse_stall_policy`` substitute its ``stop_process_group``
+    default. Previously a blank repo policy reached the round spec raw and was
+    later treated as ``stop_process_group`` at use time, and 0/False fell
+    through to the endless/defaults policy.
+    """
+
+    def _resolve_programmatic(
+        self,
+        *,
+        repo_extra: dict | None = None,
+        endless_extra: dict | None = None,
+        defaults_policy: str = "end_run",
+    ):
+        registry = parse_registry_mapping(_endless_registry())
+        registry.endless.repos[0].update(repo_extra or {})
+        registry.endless.extra.update(endless_extra or {})
+        defaults = replace(registry.defaults, stall_policy=defaults_policy)
+        with tempfile.TemporaryDirectory() as tmp:
+            return resolve_round_spec(
+                registry.endless,
+                round_number=1,
+                state_dir=Path(tmp),
+                defaults=defaults,
+            )
+
+    def test_blank_repo_policy_falls_through_to_endless_policy(self):
+        spec = self._resolve_programmatic(
+            repo_extra={"stall_policy": "   "},
+            endless_extra={"stall_policy": "wait"},
+        )
+        self.assertEqual(spec.stall_policy, "wait")
+
+    def test_blank_endless_policy_falls_through_to_defaults(self):
+        spec = self._resolve_programmatic(
+            endless_extra={"stall_policy": "  "}, defaults_policy="wait"
+        )
+        self.assertEqual(spec.stall_policy, "wait")
+
+    def test_blank_repo_policy_falls_through_to_repo_action_alias(self):
+        spec = self._resolve_programmatic(
+            repo_extra={"stall_policy": "", "stall_action": "stop"},
+            endless_extra={"stall_policy": "end_run"},
+        )
+        self.assertEqual(spec.stall_policy, "stop")
+
+    def test_precedence_and_none_sentinel_unchanged(self):
+        # repo policy > endless action > defaults, and explicit None is unset.
+        spec = self._resolve_programmatic(
+            repo_extra={"stall_policy": "wait"},
+            endless_extra={"stall_action": "end_run"},
+            defaults_policy="end_run",
+        )
+        self.assertEqual(spec.stall_policy, "wait")
+        spec = self._resolve_programmatic(
+            repo_extra={"stall_policy": None},
+            endless_extra={"stall_policy": "wait"},
+            defaults_policy="end_run",
+        )
+        self.assertEqual(spec.stall_policy, "wait")
+
+    def test_programmatic_non_string_stall_policy_rejected(self):
+        for bad in (0, False, 0.0, [], [1], {}, {"a": 1}, "bogus"):
+            for source in ("repo", "endless"):
+                with self.subTest(source=source, bad=repr(bad)):
+                    with tempfile.TemporaryDirectory() as tmp:
+                        registry = parse_registry_mapping(_endless_registry())
+                        if source == "repo":
+                            registry.endless.repos[0]["stall_policy"] = bad
+                        else:
+                            registry.endless.extra["stall_policy"] = bad
+                        with self.assertRaises(ConfigError):
+                            resolve_round_spec(
+                                registry.endless,
+                                round_number=1,
+                                state_dir=Path(tmp),
+                                defaults=replace(
+                                    registry.defaults, stall_policy="end_run"
+                                ),
+                            )
+
+    def test_yaml_parser_still_rejects_non_string_stall_policy(self):
+        # Parity guard: YAML has always rejected 0/False/containers/unknown
+        # names at the endless level and for repo entries.
+        for source in ("endless", "repo"):
+            for bad in (0, False, 0.0, [], [1], {}, {"a": 1}, "bogus"):
+                with self.subTest(source=source, bad=repr(bad)):
+                    data = _endless_registry()
+                    if source == "endless":
+                        data["endless"]["stall_policy"] = bad
+                    else:
+                        data["endless"]["repos"][0]["stall_policy"] = bad
+                    with self.assertRaises(ConfigError):
+                        _resolve(data)
+
+
 class EndlessRepoOverrideValidationTests(unittest.TestCase):
     """Repo entries override model/branch/harness/verify_commands/verify/fallback_model.
 
