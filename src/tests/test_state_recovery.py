@@ -80,6 +80,15 @@ class SanitizeTests(unittest.TestCase):
                         "lease_expires_at": 2000.0,
                     },
                     {
+                        "id": "within-budget",
+                        "state": "running",
+                        "attempts": 1,
+                        "retries": 1,
+                        "lease_owner": "live",
+                        "leased_at": 900.0,
+                        "lease_expires_at": 1000.0,
+                    },
+                    {
                         "id": "no-ts",
                         "state": "claimed",
                         "lease_owner": "crashed",
@@ -89,7 +98,9 @@ class SanitizeTests(unittest.TestCase):
             lease_ttl_s=300.0,
             now=now,
         )
-        self.assertEqual(report.stale_leases, ("stale", "no-ts"))
+        self.assertEqual(
+            report.stale_leases, ("stale", "within-budget", "no-ts")
+        )
         by_id = {task["id"]: task for task in state["tasks"]}
         self.assertEqual(by_id["stale"]["state"], "ready")
         self.assertIsNone(by_id["stale"]["lease_owner"])
@@ -97,6 +108,60 @@ class SanitizeTests(unittest.TestCase):
         self.assertEqual(by_id["fresh"]["state"], "running")
         self.assertEqual(by_id["fresh"]["lease_owner"], "live")
         self.assertEqual(by_id["no-ts"]["state"], "ready")
+        # A crashed attempt counts toward the budget: this lease may still be
+        # retried because attempts (1) do not exceed retries (1).
+        self.assertEqual(by_id["within-budget"]["state"], "ready")
+        self.assertEqual(
+            by_id["within-budget"]["last_error"], "stale_lease_recovered"
+        )
+
+    def test_stale_lease_exhausted_budget_is_blocked_not_requeued(self):
+        # Regression: sanitizing a stale lease must not grant an extra paid
+        # attempt. An active task with attempts > retries has already spent
+        # its budget (the crashed attempt counts), so it is blocked rather
+        # than requeued for another run.
+        now = 1000.0
+        state, report = sanitize_state(
+            {
+                "tasks": [
+                    {
+                        "id": "spent-ts",
+                        "state": "running",
+                        "attempts": 2,
+                        "retries": 1,
+                        "lease_owner": "old",
+                        "leased_at": 100.0,
+                        "lease_expires_at": 500.0,
+                    },
+                    {
+                        "id": "spent-no-ts",
+                        "state": "claimed",
+                        "attempts": 1,
+                        "retries": 0,
+                        "lease_owner": "crashed",
+                    },
+                ]
+            },
+            lease_ttl_s=300.0,
+            now=now,
+        )
+        self.assertEqual(
+            report.stale_leases, ("spent-ts", "spent-no-ts")
+        )
+        by_id = {task["id"]: task for task in state["tasks"]}
+        self.assertEqual(by_id["spent-ts"]["state"], "blocked")
+        self.assertEqual(by_id["spent-ts"]["last_error"], "retries_exhausted")
+        self.assertIsNone(by_id["spent-ts"]["lease_owner"])
+        self.assertEqual(by_id["spent-no-ts"]["state"], "blocked")
+        self.assertEqual(by_id["spent-no-ts"]["last_error"], "retries_exhausted")
+        self.assertEqual(
+            [
+                issue
+                for issue in report.issues
+                if issue.startswith("retries_exhausted:")
+            ],
+            ["retries_exhausted:spent-ts", "retries_exhausted:spent-no-ts"],
+        )
 
     def test_state_store_load_sanitizes_and_tracks_report(self):
         with tempfile.TemporaryDirectory() as tmp:

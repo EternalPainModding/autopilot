@@ -452,6 +452,7 @@ class SupervisorRestartRecoveryTests(unittest.TestCase):
                         model="provider-a/model-a",
                         commit_required=False,
                         lease_seconds=3600,
+                        retries=1,
                     ),
                     Task(
                         id="after",
@@ -466,7 +467,8 @@ class SupervisorRestartRecoveryTests(unittest.TestCase):
             report = supervisor.run()
             self.assertEqual(report.outcome, RunOutcome.COMPLETED)
             self.assertEqual(starts, ["setup", "after"])
-            # The crashed attempt is counted, then the resumed run completes.
+            # The crashed attempt is counted, then the resumed run completes
+            # within the retry budget (one of two attempts allowed).
             self.assertEqual(queue.get("setup").attempts, 2)
             self.assertEqual(queue.get("setup").state, TaskState.DONE)
             self.assertEqual(queue.get("after").state, TaskState.DONE)
@@ -480,6 +482,72 @@ class SupervisorRestartRecoveryTests(unittest.TestCase):
             self.assertEqual(recovered[0]["old"], "running")
             self.assertEqual(recovered[0]["new"], "ready")
             self.assertEqual(store.load()["status"], "completed")
+
+    def test_restart_blocks_active_task_with_exhausted_retries(self):
+        # Regression: crash recovery must not spend an attempt the retry
+        # budget does not allow. The crashed attempt counts, so an active task
+        # with attempts > retries is blocked instead of being rerun (the old
+        # recovery ignored the budget and paid for an extra attempt).
+        for retries, attempts in ((0, 1), (1, 2)):
+            with self.subTest(retries=retries, attempts=attempts):
+                with tempfile.TemporaryDirectory() as tmp:
+                    tmp_path = Path(tmp)
+                    seed_store = StateStore(tmp_path / "state")
+                    now = time.time()
+                    seed_store.save(
+                        {
+                            "status": "running",
+                            "running": True,
+                            "current_task": "setup",
+                            "tasks": [
+                                {
+                                    "id": "setup",
+                                    "state": "running",
+                                    "attempts": attempts,
+                                    "retries": retries,
+                                    "lease_owner": "supervisor",
+                                    "leased_at": now - 5,
+                                    "lease_expires_at": now + 3595,
+                                }
+                            ],
+                        }
+                    )
+                    starts: list[str] = []
+
+                    def on_start(task, workspace):
+                        starts.append(task.id)
+                        return HarnessResult(completed=True, exit_code=0, summary="ok")
+
+                    supervisor, queue, store, ledger = _make_env(
+                        tmp_path,
+                        [
+                            Task(
+                                id="setup",
+                                title="Exhausted setup",
+                                model="provider-a/model-a",
+                                commit_required=False,
+                                lease_seconds=3600,
+                                retries=retries,
+                            )
+                        ],
+                        harness_factory=lambda task: FakeHarness(on_start),
+                    )
+                    report = supervisor.run()
+                    self.assertEqual(report.outcome, RunOutcome.PARTIAL_FAILURE)
+                    self.assertEqual(starts, [])
+                    task = queue.get("setup")
+                    self.assertEqual(task.state, TaskState.BLOCKED)
+                    self.assertEqual(task.attempts, attempts)
+                    self.assertEqual(task.last_error, "retries_exhausted")
+                    blocked = [
+                        event
+                        for event in ledger.read_all()
+                        if event.get("kind") == "stale_lease_recovered"
+                        and event.get("new") == "blocked"
+                    ]
+                    self.assertEqual(len(blocked), 1)
+                    self.assertEqual(blocked[0]["task_id"], "setup")
+                    self.assertEqual(store.load()["tasks"][0]["state"], "blocked")
 
 
 class SupervisorDependencyRetryTests(unittest.TestCase):

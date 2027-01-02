@@ -354,18 +354,26 @@ class WatchdogHooks:
             old = str(task.get("state") or "")
             if old not in _ACTIVE_STATES:
                 continue
-            task["state"] = "ready"
+            try:
+                attempts = max(0, int(task.get("attempts", 0)))
+                retries = max(0, int(task.get("retries", 0)))
+            except (TypeError, ValueError, OverflowError):
+                attempts, retries = 0, 0
+            exhausted = attempts > retries
+            task["state"] = "blocked" if exhausted else "ready"
             task["lease_owner"] = None
             task["leased_at"] = None
             task["lease_expires_at"] = None
-            task["last_error"] = "stale_lease_recovered"
+            task["last_error"] = (
+                "retries_exhausted" if exhausted else "stale_lease_recovered"
+            )
             recovered += 1
             ledger.append(
                 "stale_lease_recovered",
                 task_id=str(task.get("id") or ""),
                 old=old,
-                new="ready",
-                reason="supervisor_dead",
+                new="blocked" if exhausted else "ready",
+                reason="retries_exhausted" if exhausted else "supervisor_dead",
                 source="watchdog",
             )
         if recovered:

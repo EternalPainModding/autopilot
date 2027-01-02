@@ -101,7 +101,13 @@ def _ledger_events(state_dir: Path) -> list[dict]:
     return Ledger(state_dir / "ledger.jsonl").read_all()
 
 
-def _write_delay_tasks(path: Path, repo: Path, *, delay: float = 0.7) -> None:
+def _write_delay_tasks(
+    path: Path,
+    repo: Path,
+    *,
+    delay: float = 0.7,
+    retries: int = 0,
+) -> None:
     repo.mkdir(parents=True, exist_ok=True)
     path.write_text(
         "version: 2\n"
@@ -112,7 +118,7 @@ def _write_delay_tasks(path: Path, repo: Path, *, delay: float = 0.7) -> None:
         "  harness: stub\n"
         "  commit_required: false\n"
         "  verify: false\n"
-        "  retries: 0\n"
+        f"  retries: {retries}\n"
         "  stall_seconds: 30\n"
         "tasks:\n"
         "  - id: t1\n"
@@ -301,7 +307,7 @@ class LiveControlE2ETests(unittest.TestCase):
             state_dir = root / "state"
             tasks = root / "tasks.yaml"
             repo = root / "repo"
-            _write_delay_tasks(tasks, repo, delay=2.5)
+            _write_delay_tasks(tasks, repo, delay=2.5, retries=1)
             # Keep only t1 so restart is deterministic.
             text = tasks.read_text(encoding="utf-8")
             tasks.write_text(text.split("  - id: t2", 1)[0], encoding="utf-8")
@@ -409,6 +415,97 @@ class LiveControlE2ETests(unittest.TestCase):
                     if line.strip()
                 ]
                 self.assertIn("crash", [item["event"] for item in alerts])
+            finally:
+                _kill_group(proc)
+                if new_pid is not None:
+                    try:
+                        os.killpg(new_pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError, OSError):
+                        pass
+
+    def test_watchdog_fix_does_not_spend_exhausted_retry_budget(self):
+        # Regression: after a SIGKILL the active task still holds a valid
+        # lease, and recovery requeued it even when the crashed attempt had
+        # already spent the task's retry budget. With retries: 0 the task must
+        # be blocked instead of starting a second paid attempt.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            tasks = root / "tasks.yaml"
+            repo = root / "repo"
+            _write_delay_tasks(tasks, repo, delay=2.5)
+            # Keep only t1 so restart is deterministic; retries stays 0 so
+            # the single crashed attempt has exhausted the budget.
+            text = tasks.read_text(encoding="utf-8")
+            tasks.write_text(text.split("  - id: t2", 1)[0], encoding="utf-8")
+            proc = _spawn_run(tasks, state_dir)
+            old_pid: int | None = None
+            new_pid: int | None = None
+            try:
+                self.assertTrue(
+                    _wait_for(
+                        lambda: _state(state_dir).get("current_task") == "t1"
+                        and read_pid_file(state_dir / PID_FILENAME) is not None
+                    ),
+                    "live run never wrote pid file",
+                )
+                old_entry = read_pid_file(state_dir / PID_FILENAME)
+                self.assertIsNotNone(old_entry)
+                old_pid = int(old_entry["pid"])
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=5)
+                self.assertTrue(
+                    _wait_for(lambda: not pid_entry_alive(old_entry)),
+                    "killed supervisor still reported alive",
+                )
+                fixed = subprocess.run(
+                    [
+                        "bash",
+                        str(REPO_ROOT / "bin" / "autopilot-watchdog.sh"),
+                        "--fix",
+                        "--state-dir",
+                        str(state_dir),
+                        "--tasks",
+                        str(tasks),
+                        "--startup-wait",
+                        "1.0",
+                    ],
+                    cwd=str(REPO_ROOT),
+                    env=_env(state_dir),
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                self.assertEqual(fixed.returncode, 0, fixed.stdout + fixed.stderr)
+                state = _state(state_dir)
+                task = next(
+                    item for item in state["tasks"] if item["id"] == "t1"
+                )
+                self.assertEqual(task["state"], "blocked")
+                self.assertEqual(task["last_error"], "retries_exhausted")
+                self.assertEqual(task["attempts"], 1)
+                starts = [
+                    event
+                    for event in _ledger_events(state_dir)
+                    if event.get("kind") == "start"
+                    and event.get("task_id") == "t1"
+                ]
+                self.assertEqual(len(starts), 1)
+                # A restart may still be spawned, but it must not run the
+                # exhausted task; reap it so no leaked process remains.
+                entry = read_pid_file(state_dir / PID_FILENAME)
+                if entry is not None:
+                    try:
+                        candidate = int(entry["pid"])
+                    except (TypeError, ValueError):
+                        candidate = None
+                    if (
+                        candidate is not None
+                        and candidate != old_pid
+                        and pid_entry_alive(entry)
+                    ):
+                        new_pid = candidate
             finally:
                 _kill_group(proc)
                 if new_pid is not None:

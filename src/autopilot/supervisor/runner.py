@@ -1700,25 +1700,32 @@ class Supervisor:
         the lease TTL (default 3600s) after a crash/SIGKILL would stall the
         run with a partial-failure report and zero progress. Mirrors the
         watchdog's stale-lease recovery, which also treats the free flock as
-        authoritative.
+        authoritative. A task that already spent its retry budget is blocked
+        with ``retries_exhausted`` instead of being requeued: the crashed
+        attempt counts, and no extra paid attempt may start. Returns the ids
+        requeued to READY.
         """
         requeued: list[str] = []
         for task in self.queue.tasks():
             if task.state not in ACTIVE_STATES:
                 continue
             old = task.state.value
-            task.state = TaskState.READY
+            exhausted = task.attempts > task.retries
+            task.state = TaskState.BLOCKED if exhausted else TaskState.READY
             task.lease_owner = None
             task.leased_at = None
             task.lease_expires_at = None
-            task.last_error = "stale_lease_recovered"
-            requeued.append(task.id)
+            task.last_error = (
+                "retries_exhausted" if exhausted else "stale_lease_recovered"
+            )
+            if not exhausted:
+                requeued.append(task.id)
             self._ledger(
                 "stale_lease_recovered",
                 task_id=task.id,
                 old=old,
-                new="ready",
-                reason="supervisor_dead",
+                new="blocked" if exhausted else "ready",
+                reason="retries_exhausted" if exhausted else "supervisor_dead",
                 source=self.owner,
             )
         return requeued

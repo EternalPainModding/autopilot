@@ -279,6 +279,17 @@ def sanitize_state(
             attempts = 0
             issues.append(f"negative_attempts:{task_id}")
         entry["attempts"] = attempts
+        retries_raw = entry.get("retries", 0)
+        if isinstance(retries_raw, bool):
+            retries = 0
+        else:
+            try:
+                retries = int(retries_raw)
+            except (TypeError, ValueError, OverflowError):
+                retries = 0
+        if retries < 0:
+            retries = 0
+        entry["retries"] = retries
         entry["lease_owner"] = entry.get("lease_owner") or None
         entry["leased_at"] = _coerce_float(entry.get("leased_at"))
         entry["lease_expires_at"] = _coerce_float(entry.get("lease_expires_at"))
@@ -298,11 +309,20 @@ def sanitize_state(
             if stale:
                 stale_leases.append(task_id)
                 issues.append(f"stale_lease:{task_id}")
-                entry["state"] = "ready"
+                # A dead leader must not silently grant an extra paid attempt
+                # when the task already spent its retry budget. Treat an
+                # exhausted active lease like a failed last attempt: block it
+                # instead of requeueing it for another run.
+                if attempts > entry["retries"]:
+                    entry["state"] = "blocked"
+                    entry["last_error"] = "retries_exhausted"
+                    issues.append(f"retries_exhausted:{task_id}")
+                else:
+                    entry["state"] = "ready"
+                    entry["last_error"] = "stale_lease_recovered"
                 entry["lease_owner"] = None
                 entry["leased_at"] = None
                 entry["lease_expires_at"] = None
-                entry["last_error"] = "stale_lease_recovered"
         else:
             entry["lease_owner"] = None
             entry["leased_at"] = None
