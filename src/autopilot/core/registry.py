@@ -394,6 +394,36 @@ def _endless_repo_text(value: Any, field_name: str) -> str | None:
     return value.strip() or None
 
 
+def _configured_string(value: Any, field_name: str) -> str | None:
+    """Validate a text setting; non-strings fail closed.
+
+    Booleans, numbers, mappings, and sequences are never valid model ids,
+    paths, branch names, or harness names: stringifying them silently sends a
+    task to a bogus value (for example ``"['a', 'b']"`` or ``"True"``).
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ConfigError(f"{field_name} must be a string")
+    return value
+
+
+def _configured_task_id(value: Any, field_name: str) -> str | None:
+    """Validate a stop_after task id.
+
+    ``stop_after`` names a task, so a YAML integer is kept as text (that is how
+    an unquoted numeric id was parsed before); booleans and containers are
+    invalid and previously stringified into nonsense ids.
+    """
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value.strip() or None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ConfigError(f"{field_name} must be a string task id")
+    return str(value)
+
+
 def parse_endless_models(
     value: Any, field_name: str = "endless: models"
 ) -> tuple[str, ...] | None:
@@ -463,17 +493,20 @@ def _parse_defaults(raw: Any) -> RegistryDefaults:
         raw.get("stall_windows"), "defaults: stall_windows", minimum=1
     )
     stop_after_raw = raw.get("stop_after")
-    stop_after = (
-        str(stop_after_raw).strip()
-        if stop_after_raw is not None and str(stop_after_raw).strip()
-        else None
-    )
+    stop_after = _configured_task_id(stop_after_raw, "defaults: stop_after")
     verify_timeout_seconds = _positive_float_or_default(
         raw.get("verify_timeout_seconds"),
         "verify_timeout_seconds",
         task_id="defaults",
         default=DEFAULT_VERIFY_TIMEOUT_SECONDS,
     )
+    repo = _configured_string(raw.get("repo"), "defaults: repo")
+    branch = _configured_string(raw.get("branch"), "defaults: branch")
+    model = _configured_string(raw.get("model"), "defaults: model")
+    fallback_model = _configured_string(
+        raw.get("fallback_model"), "defaults: fallback_model"
+    )
+    harness = _configured_string(raw.get("harness"), "defaults: harness")
     return RegistryDefaults(
         retries=retries,
         verify=_coerce_verify(raw.get("verify", True)),
@@ -490,11 +523,11 @@ def _parse_defaults(raw: Any) -> RegistryDefaults:
         lease_seconds=_as_float(
             lease_raw, "lease_seconds", task_id="defaults", minimum=0.0
         ),
-        repo=raw.get("repo"),
-        branch=raw.get("branch"),
-        model=raw.get("model"),
-        fallback_model=raw.get("fallback_model"),
-        harness=raw.get("harness"),
+        repo=repo,
+        branch=branch,
+        model=model,
+        fallback_model=fallback_model,
+        harness=harness,
         verify_commands=verify_commands,
         extra=extra,
     )
@@ -536,6 +569,10 @@ def _parse_task(
         )
     if "lease_ttl_seconds" in extra and "lease_seconds" not in entry:
         merged["lease_seconds"] = extra.pop("lease_ttl_seconds")
+    for text_field in ("repo", "branch", "model", "fallback_model", "harness"):
+        _configured_string(
+            merged.get(text_field), f"task {task_id}: {text_field}"
+        )
     retries_raw = merged.get("retries", 0)
     if isinstance(retries_raw, bool) or (
         isinstance(retries_raw, float) and not retries_raw.is_integer()

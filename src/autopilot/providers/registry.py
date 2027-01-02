@@ -179,6 +179,14 @@ class ProviderRegistry:
         self._providers: dict[str, ProviderSpec] = {}
 
     def register(self, spec: ProviderSpec) -> None:
+        """Validate and add a provider.
+
+        ``compatibility_notes`` is free-form display metadata but must stay a
+        string: stringifying a mapping/list would bake resolved placeholder
+        secrets into the public projection.
+        """
+        if not isinstance(spec.compatibility_notes, str):
+            raise ConfigError("provider compatibility_notes must be a string")
         if not isinstance(spec.name, str) or not spec.name.strip():
             raise ConfigError("provider name must be non-empty")
         if spec.name != spec.name.strip():
@@ -242,8 +250,8 @@ class ProviderRegistry:
         if not isinstance(data, Mapping):
             raise ConfigError("providers config must be a mapping")
         resolved = resolve_env_placeholders(data, env, context="providers config")
-        raw_entries: dict[str, Mapping[str, Any]] = {}
         raw_source = data.get("providers", []) if isinstance(data, Mapping) else []
+        raw_entries: dict[str, Mapping[str, Any]] = {}
         if isinstance(raw_source, Mapping):
             for raw_name, raw_spec in raw_source.items():
                 if isinstance(raw_spec, Mapping):
@@ -253,6 +261,17 @@ class ProviderRegistry:
             for raw_spec in raw_source:
                 if isinstance(raw_spec, Mapping) and raw_spec.get("name"):
                     raw_entries[str(raw_spec["name"])] = raw_spec
+        # Raw names are matched by their resolved name: a provider name that
+        # itself contains ``{env:...}`` would otherwise miss here and skip
+        # placeholder masking, leaking a resolved base_url token into the
+        # public/state projection.
+        resolved_raw_entries: dict[str, Mapping[str, Any]] = {}
+        for raw_key, raw_spec in raw_entries.items():
+            resolved_key = resolve_env_placeholders(
+                str(raw_key), env, context="providers config"
+            )
+            if isinstance(resolved_key, str):
+                resolved_raw_entries[resolved_key] = raw_spec
         registry = cls()
         bad_root = {
             str(field)
@@ -365,9 +384,16 @@ class ProviderRegistry:
                 ) from exc
             if not math.isfinite(timeout_s):
                 raise ConfigError(f"provider {name}: timeout_s must be positive")
+            compatibility_notes = spec.get("compatibility_notes")
+            if compatibility_notes is not None and not isinstance(
+                compatibility_notes, str
+            ):
+                raise ConfigError(
+                    f"provider {name}: compatibility_notes must be a string"
+                )
             base_url = _validate_base_url(spec.get("base_url"), name or "<unnamed>")
             public_fields: dict[str, Any] = {}
-            raw_spec = raw_entries.get(name)
+            raw_spec = resolved_raw_entries.get(name)
             if isinstance(raw_spec, Mapping):
                 for field_name in (
                     "base_url",
@@ -392,7 +418,7 @@ class ProviderRegistry:
                     default_model_profile=default_model_profile,
                     capabilities=capabilities,
                     timeout_s=timeout_s,
-                    compatibility_notes=str(spec.get("compatibility_notes") or ""),
+                    compatibility_notes=compatibility_notes or "",
                     headers_env={str(k): str(v) for k, v in headers_env.items()},
                     public_fields=public_fields,
                 )
