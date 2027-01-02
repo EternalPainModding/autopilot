@@ -22,18 +22,6 @@ from autopilot.core.state import (
     task_entries,
 )
 
-_ACTIVE = frozenset({"claimed", "running", "verifying"})
-_TERMINAL = frozenset(
-    {
-        "completed",
-        "partial_failure",
-        "stopped_after_boundary",
-        "stopped",
-        "stalled",
-        "cost_stopped",
-    }
-)
-
 
 def _safe_int(value: Any, default: int = 0) -> int:
     if isinstance(value, bool):
