@@ -19,12 +19,6 @@
   <strong>Ein Repository, eine Aufgabenliste: Autopilot lässt deinen Coding-Agenten laufen, prüft die Arbeit, committet was besteht, und macht weiter.</strong>
 </p>
 
-<p align="center">
-  <img src="docs/media/tui-queue.png" alt="Autopilot Terminal-Ansicht — Batch/Queue" width="780">
-</p>
-<p align="center">
-  <sub>Terminal-Ansicht (schreibgeschützte Projektion): Live-Queue, Ledger, Kosten, Provider-Status und Health.</sub>
-</p>
 
 Autopilot ist eine selbst gehostete Orchestrierungsschicht für Coding-Agenten.
 Es arbeitet eine `tasks.yaml`-Liste gegen dein Repository ab, prüft jede

@@ -9,6 +9,14 @@ community-ready rewrite.
 
 Endless-phase resilience and commit-safety hardening on top of 0.2.1.
 
+### Changed (docs / media)
+
+- **One consistent demo set replaces the demo GIF:** the page, both READMEs,
+  and the TUI operator-view diagram now show the same four-task demo state
+  (`demo-queue.png`, `demo-ledger.png`, rebuilt `quickstart-tui.png`); the old
+  `tui-queue.png` mock (placeholder model names, stale runtimes) and the
+  `demo-loop.gif` are gone.
+
 ### Fixed
 
 - **Ledger alert backfill re-delivered every historical incident:** repeated

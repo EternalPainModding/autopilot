@@ -19,12 +19,6 @@
   <strong>Give it a repository and a task list. It runs your coding agent, verifies the work, commits what passes, and moves on.</strong>
 </p>
 
-<p align="center">
-  <img src="docs/media/tui-queue.png" alt="Autopilot terminal operator view — Batch/Queue" width="780">
-</p>
-<p align="center">
-  <sub>Terminal operator view (read-only projection): live queue, ledger, cost, provider status, and health.</sub>
-</p>
 
 Autopilot is a self-hosted orchestration layer for coding agents. It works
 through a `tasks.yaml` list against your repository, gates every change on your
