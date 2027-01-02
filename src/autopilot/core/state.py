@@ -24,6 +24,16 @@ from typing import Any, Callable, Iterator, Mapping
 from .ledger import Ledger, cost_summary
 
 _ACTIVE_STATES = frozenset({"claimed", "running", "verifying"})
+_TERMINAL_STATUSES = frozenset(
+    {
+        "completed",
+        "partial_failure",
+        "stopped_after_boundary",
+        "stopped",
+        "stalled",
+        "cost_stopped",
+    }
+)
 _VALID_STATES = frozenset(
     {
         "pending",
@@ -68,6 +78,37 @@ def _coerce_float(value: Any) -> float | None:
     return number
 
 
+def resolved_status(
+    state: Mapping[str, Any] | None, *, stop_requested: bool = False
+) -> str:
+    """Return the run status shown by read-only projections.
+
+    The supervisor writes ``status="running"`` with ``current_task=None`` and
+    ``running=False`` between endless rounds and between batch tasks; the loop
+    is still live, so that must not be reported as idle. Active task rows,
+    the live ``running`` flag, and the explicit terminal statuses are handled
+    here so the TUI, the headless summary, and health never disagree.
+    """
+    if not isinstance(state, Mapping):
+        return "idle"
+    if stop_requested:
+        return "stopped"
+    raw = str(state.get("status") or "")
+    if raw in {"stalled", "cost_stopped"}:
+        return raw
+    if any(
+        isinstance(entry, Mapping)
+        and str(entry.get("state") or "") in _ACTIVE_STATES
+        for entry in task_entries(state)
+    ):
+        return "running"
+    if bool(state.get("running")) or raw == "running":
+        return "running"
+    if raw in _TERMINAL_STATUSES:
+        return raw
+    return "idle"
+
+
 def current_task_id(
     state: Mapping[str, Any] | None,
     *,
@@ -82,6 +123,8 @@ def current_task_id(
     stale id.
     """
     if not isinstance(state, Mapping):
+        return None
+    if stop_requested:
         return None
     explicit = str(state.get("current_task") or "")
     if explicit:
@@ -512,14 +555,15 @@ def health_snapshot(
     event_list = list(events or [])
     found: list[str] = list(issues)
     active_task: str | None = None
-    if state.get("current_task"):
-        active_task = str(state["current_task"])
-    else:
-        tasks: list[Any] = []
-        for entry in task_entries(state):
-            if isinstance(entry, Mapping) and str(entry.get("state", "")) in _ACTIVE_STATES:
-                active_task = str(entry.get("id") or "")
-                break
+    if not stop_requested:
+        if state.get("current_task"):
+            active_task = str(state["current_task"])
+        else:
+            tasks: list[Any] = []
+            for entry in task_entries(state):
+                if isinstance(entry, Mapping) and str(entry.get("state", "")) in _ACTIVE_STATES:
+                    active_task = str(entry.get("id") or "")
+                    break
     if stop_requested:
         found.append("stop_active")
         status = "stopped"
@@ -533,10 +577,16 @@ def health_snapshot(
         status = "degraded"
         ready = False
         detail = "supervision degraded; inspect ledger/state"
-    elif active_task is not None or state.get("running"):
+    elif active_task is not None or bool(
+        state.get("running")
+    ) or str(state.get("status") or "") == "running":
         status = "running"
         ready = True
-        detail = f"task active: {active_task}" if active_task else "run active"
+        detail = (
+            f"task active: {active_task}"
+            if active_task
+            else "run active between tasks or endless rounds"
+        )
     else:
         status = "idle"
         ready = True

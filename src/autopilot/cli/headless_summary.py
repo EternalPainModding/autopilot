@@ -17,6 +17,7 @@ from autopilot.core.state import (
     StateStore,
     current_task_id,
     health_snapshot,
+    resolved_status,
     stall_status,
     task_entries,
 )
@@ -111,19 +112,8 @@ def summarize_state_dir(state_dir: Path) -> dict[str, Any]:
     stop_reason = str(state.get("stop_reason") or "")
     if stop_requested and not stop_reason:
         stop_reason = store.stop_reason() or "stop requested"
-    active = any(str(task.get("state", "")) in _ACTIVE for task in tasks)
-    running = bool(state.get("running"))
     raw_status = str(state.get("status") or "")
-    if stop_requested:
-        status = "stopped"
-    elif raw_status in {"stalled", "cost_stopped"}:
-        status = raw_status
-    elif active or running:
-        status = "running"
-    elif raw_status in _TERMINAL:
-        status = raw_status
-    else:
-        status = "idle"
+    status = resolved_status(state, stop_requested=stop_requested)
     stall = stall_status(state, events)
     health = health_snapshot(state, events, stop_requested=stop_requested)
     cost = cost_summary(events)
