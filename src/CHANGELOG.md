@@ -201,6 +201,20 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
   endless/defaults setting, and `resolve_round_spec` fails closed on
   programmatic configs too — bad config exits `2` before any paid attempt.
 
+- **Endless repo text/command overrides validate at load:** `model`, `branch`,
+  `harness`, `verify_commands`, `verify`, and `fallback_model` were read per
+  round but never validated, so malformed values were silently stringified or
+  dropped: `verify_commands: 123` fell back to the base commands (nested
+  list items were dropped), `harness: {"a": 1}` became its repr,
+  `fallback_model: 123` became `"123"`, and `verify: "banana"` reached the
+  task as a truthy string (or `123` stayed non-boolean). These keys now
+  validate at load like the other repo keys (strict booleans, string-or-list
+  commands with no nested containers, non-empty strings, with `0`/`1`
+  accepted for booleans), explicit `null` still falls through repo > endless
+  > defaults, text/command emptiness is treated as unset, and
+  `resolve_round_spec` re-validates programmatically built configs too — bad
+  config exits `2` before any paid attempt.
+
 - **Status projection and watchdog/command regressions:** expanded-glyph style
   span remapping, resolved status parity across TUI/headless/health (including
   STOP precedence and between-round liveness), unverifiable PID entries being

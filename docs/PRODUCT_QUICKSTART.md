@@ -167,7 +167,9 @@ Key fields:
   `retries`, `verify_timeout_seconds`, and `fallback_model` per round. They
   resolve repo entry > endless level > defaults for every endless round, and
   malformed values are configuration errors (exit `2` before any paid
-  attempt).
+  attempt). An explicit `null` is the unset sentinel and falls through to the
+  endless level, then defaults; for text/command overrides an empty string or
+  list is treated the same way (`false`/`0` remain boolean values).
 
 Git safety: commits are created on the task branch and stage only paths
 changed/created by the task; pre-existing dirty/untracked files are left
