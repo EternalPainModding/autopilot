@@ -169,7 +169,10 @@ Key fields:
   malformed values are configuration errors (exit `2` before any paid
   attempt). An explicit `null` is the unset sentinel and falls through to the
   endless level, then defaults; for text/command overrides an empty string or
-  list is treated the same way (`false`/`0` remain boolean values).
+  list is treated the same way (`false`/`0` remain boolean values). The
+  endless-level `model`/`harness` must themselves be strings (a YAML mapping
+  or list there is a configuration error), and every repo entry must name a
+  non-empty string `repo` path.
 
 Git safety: commits are created on the task branch and stage only paths
 changed/created by the task; pre-existing dirty/untracked files are left

@@ -11,6 +11,14 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
 
 ### Fixed
 
+- **Endless-level model/harness and repo paths fail closed:** previously
+  an endless-level `model: {bad: shape}` or `harness: [x]` was silently
+  `str()`-ified into a bogus model/harness id, a repo entry with a numeric,
+  empty, or missing `repo` resolved to that repr or to the current directory,
+  and a theme's numeric model was stringified. The YAML parser (and
+  programmatic `EndlessConfig` resolution) now requires `model`/`harness` at
+  the endless level and every `repo` entry's `repo` path to be non-empty
+  strings, rejecting malformed values with exit `2` before any paid attempt.
 - **Watchdog fix() tolerates a lock-held leader without a PID entry:**
   the supervisor exports `supervisor.pid` only after acquiring the leader
   lock, so `watchdog --fix` running in that startup window -- or after the
