@@ -68,10 +68,15 @@ Scope: clean-room skeleton under `src/` per `docs/PRODUCT_PLAN.md` (sections
 - Unmet dependencies keep a task `PENDING` while the dependency is still
   active/pending; a missing or failed/blocked/stopped dependency transitions it
   to `BLOCKED` with a `missing_dependency:*` / `dependency_failed:*` reason.
-- Graceful STOP (current default): `honor_stop()` moves pending/ready/failed/
-  blocked tasks to `STOPPED`, leaves active tasks running, and claims are
-  refused with `StopRequested`. Active-task interruption remains opt-in target
-  state for a later round.
+- Graceful STOP (current default): `honor_stop()` moves *queued* tasks
+  (pending/ready) to `STOPPED`, leaves active tasks running, and claims are
+  refused with `StopRequested`. Failed/blocked/verified tasks keep their state
+  and `last_error`: the resume path (`restore_state`) turns every stopped task
+  back into a ready one, so stopping a non-queued task would silently resurrect
+  it past the retry policy (fail-fast, exhausted retries) and the explicit
+  `autopilot retry` control path. Resuming a stopped task also clears the stop
+  stamp from `last_error` (a pause is not an error of the task). Active-task
+  interruption remains opt-in target state for a later round.
 - `stop_after`: once the boundary task reaches a terminal/failed/blocked/stopped
   state, further claims raise `StopRequested`.
 - Missing required commit raises `MissingCommitError` and leaves the task
@@ -309,11 +314,15 @@ imported or copied.
 
 ## Stall detection
 
-- `stall_seconds` is an activity-window length, not a total task runtime limit.
-  No default maximum runtime exists; active tasks may run indefinitely as long
-  as CPU, output/events, or workspace fingerprints show activity across
-  windows. `stall_windows` (default 1) is the number of consecutive empty
-  windows required to flag a stall. `stall_seconds <= 0` disables detection.
+- `stall_seconds` is an activity-window length, not a total task runtime
+  limit; there is no default maximum runtime for stalled tasks. Active tasks
+  may run indefinitely as long as CPU, output/events, or workspace
+  fingerprints show activity across windows. Verification has its own,
+  independent per-command budget (`verify_timeout_seconds`, default 3600;
+  positive when set), so a small stall window never kills a legitimate slow
+  verification and `stall_seconds: 0` leaves verification bounded.
+  `stall_windows` (default 1) is the number of consecutive empty windows
+  required to flag a stall. `stall_seconds <= 0` disables detection.
 - Activity sources: process-group CPU time from `/proc` (`utime+stime` summed
   across the group), harness output/event counters, and a deterministic
   workspace fingerprint (path/size/mtime digest, skipping `.git` and caches).
@@ -779,8 +788,10 @@ document update).
   never mutated) and surfaced as an actionable message (`repair the file or
   rebuild from the ledger with 'autopilot run --rebuild-state'`) in the header
   token `state=unreadable`, the Queue empty state, and the Status view
-  `state_error` row. `AutopilotApp.snapshot_text()` now uses the terminal size
-  so plain snapshots match the responsive widget rendering. Failure summaries now also cover `retries_exhausted`,
+  `state_error` row. `AutopilotApp.snapshot_text()` now passes the header,
+  body, and footer widths and the terminal height so plain snapshots match
+  the responsive widget rendering, including display-cell measurement and
+  short-terminal chrome retention. Failure summaries now also cover `retries_exhausted`,
   missing/dependency failures, and auth/config errors. Control exceptions show
   `failed: ... — inspect Status view`.
 

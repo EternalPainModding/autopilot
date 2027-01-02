@@ -64,6 +64,7 @@ from autopilot.supervision.health import (
 )
 from autopilot.supervision.watchdog import WatchdogHooks, main as watchdog_main
 from autopilot.supervisor import RunOutcome, Supervisor
+from autopilot.supervisor.commit import commit_verified_work, pre_task_snapshot
 from autopilot.tui import load_projection
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -84,6 +85,26 @@ def _run_main(argv: list[str], state_dir: Path, extra_env: dict[str, str] | None
         with redirect_stdout(out), redirect_stderr(err):
             code = main(argv)
     return code, out.getvalue(), err.getvalue()
+
+
+def _git(repo: Path, *args: str) -> str:
+    completed = subprocess.run(
+        ["git", *args],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return completed.stdout
+
+
+def _init_repo(root: Path, *, branch: str = "experimental") -> Path:
+    repo = root / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", branch)
+    _git(repo, "config", "user.name", "Test User")
+    _git(repo, "config", "user.email", "test@example.invalid")
+    return repo
 
 
 class LedgerRedactionR16Tests(unittest.TestCase):
@@ -1030,6 +1051,101 @@ class TuiConfigR16Tests(unittest.TestCase):
             self.assertTrue(projection.banner_enabled)
             self.assertTrue(projection.high_contrast)
             self.assertTrue(projection.ascii_mode)
+
+
+class HarnessCommitLeftoversTests(unittest.TestCase):
+    def test_commits_task_deliverables_left_after_harness_commit(self):
+        # Regression: any HEAD move was treated as a complete task commit, so
+        # an agent that ran `git commit -am` and left a new deliverable
+        # untracked had that deliverable dropped and the task reported done.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+            _git(repo, "commit", "--allow-empty", "-q", "-m", "base")
+            head_before = _git(repo, "rev-parse", "HEAD").strip()
+            (repo / "keep.txt").write_text("preexisting untracked\n", encoding="utf-8")
+            snapshot = pre_task_snapshot(repo)
+
+            (repo / "tracked.txt").write_text("harness tracked\n", encoding="utf-8")
+            _git(repo, "add", "tracked.txt")
+            _git(repo, "commit", "-q", "-m", "agent partial commit")
+            harness_head = _git(repo, "rev-parse", "HEAD").strip()
+            (repo / "delivery.txt").write_text("task deliverable\n", encoding="utf-8")
+
+            result = commit_verified_work(
+                Task(id="t1", commit_required=True),
+                repo,
+                base_head=head_before,
+                pre_snapshot=snapshot,
+            )
+            self.assertTrue(result.commit_present, result.reason)
+            self.assertTrue(result.created)
+            self.assertEqual(result.reason, "committed")
+            self.assertEqual(_git(repo, "rev-parse", "HEAD~1").strip(), harness_head)
+            tracked = _git(repo, "ls-tree", "-r", "--name-only", "HEAD").split()
+            self.assertIn("delivery.txt", tracked)
+            self.assertIn("tracked.txt", tracked)
+            self.assertNotIn("keep.txt", tracked)
+            self.assertTrue((repo / "keep.txt").exists())
+            self.assertEqual(_git(repo, "show", "HEAD:delivery.txt"), "task deliverable\n")
+
+    def test_clean_harness_commit_still_reports_harness_commit_detected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+            _git(repo, "commit", "--allow-empty", "-q", "-m", "base")
+            head_before = _git(repo, "rev-parse", "HEAD").strip()
+            snapshot = pre_task_snapshot(repo)
+            (repo / "tracked.txt").write_text("harness tracked\n", encoding="utf-8")
+            _git(repo, "add", "tracked.txt")
+            _git(repo, "commit", "-q", "-m", "agent commit")
+
+            result = commit_verified_work(
+                Task(id="t1", commit_required=True),
+                repo,
+                base_head=head_before,
+                pre_snapshot=snapshot,
+            )
+            self.assertTrue(result.commit_present)
+            self.assertFalse(result.created)
+            self.assertEqual(result.reason, "harness_commit_detected")
+
+
+class PreexistingStagedRenameModeTests(unittest.TestCase):
+    def test_commits_mode_change_on_preexisting_staged_rename_destination(self):
+        # Regression: the rename status hides a mode-only change on the
+        # destination once it is staged, so the task's chmod looked like no
+        # task-owned change and the executable bit never reached HEAD.  The
+        # index-vs-HEAD mode delta must be part of the fingerprint baseline.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+            (repo / "old.txt").write_text("old\n", encoding="utf-8")
+            _git(repo, "add", "old.txt")
+            _git(repo, "commit", "-q", "-m", "base")
+            _git(repo, "mv", "old.txt", "new.txt")
+            head_before = _git(repo, "rev-parse", "HEAD").strip()
+            snapshot = pre_task_snapshot(repo)
+
+            (repo / "new.txt").write_text("old\n", encoding="utf-8")
+            os.chmod(repo / "new.txt", 0o755)
+            _git(repo, "add", "new.txt")
+
+            result = commit_verified_work(
+                Task(id="t1", commit_required=True),
+                repo,
+                base_head=head_before,
+                pre_snapshot=snapshot,
+            )
+            self.assertTrue(result.commit_present, result.reason)
+            self.assertTrue(result.created)
+            self.assertEqual(result.reason, "committed")
+            self.assertEqual(
+                _git(repo, "ls-tree", "HEAD", "new.txt").split()[0],
+                "100755",
+            )
+            self.assertNotIn(
+                "old.txt",
+                _git(repo, "ls-tree", "-r", "--name-only", "HEAD").split(),
+            )
+            self.assertEqual(_git(repo, "status", "--porcelain"), "")
 
 
 if __name__ == "__main__":

@@ -30,6 +30,7 @@ from .config import AlertConfig, SupervisionConfig, load_supervision_config
 _ALERT_LOG = "alerts.jsonl"
 _ALERT_STATE = "alerts-state.json"
 _MAX_SEEN = 1000
+_MAX_ALERTED = 5000
 _MAX_FAILURES = 100
 
 
@@ -45,9 +46,17 @@ def _parse_int(raw: str | None, default: int) -> int:
     if raw is None or not str(raw).strip():
         return default
     try:
-        return max(0, int(str(raw).strip()))
+        value = int(str(raw).strip())
     except ValueError:
         return default
+    if value < 0:
+        # Negative values are invalid input, not a request to disable the
+        # limit: 0 is the "unlimited" sentinel, so clamping negatives to 0
+        # would silently fail open. Fall back to the configured default
+        # (the safe direction), matching the JSON config parser which
+        # rejects negatives outright.
+        return default
+    return value
 
 
 def _safe_int(value: Any, default: int = 0) -> int:
@@ -192,6 +201,7 @@ class AlertManager:
         if not self.state_path.exists():
             return {
                 "seen": [],
+                "alerted": [],
                 "recent": [],
                 "duplicates": 0,
                 "rate_limited": 0,
@@ -206,6 +216,11 @@ class AlertManager:
             parsed = {}
         state = {
             "seen": parsed.get("seen") if isinstance(parsed.get("seen"), list) else [],
+            "alerted": (
+                parsed.get("alerted")
+                if isinstance(parsed.get("alerted"), list)
+                else []
+            ),
             "recent": (
                 parsed.get("recent") if isinstance(parsed.get("recent"), list) else []
             ),
@@ -260,10 +275,10 @@ class AlertManager:
                 # Unparseable dedupe keys can never expire; drop them.
                 continue
             try:
-                within = (
-                    abs((now - then).total_seconds())
-                    <= self.dedupe_window_seconds
-                )
+                # One-sided relative to ``now``: replaying an old ledger
+                # event must not evict keys emitted after it (an absolute
+                # difference did exactly that on every backfill).
+                within = 0 <= (now - then).total_seconds() <= self.dedupe_window_seconds
             except (OverflowError, ValueError):
                 within = False
             if within:
@@ -283,7 +298,7 @@ class AlertManager:
             if then is None:
                 continue
             try:
-                within = abs((now - then).total_seconds()) < 60.0
+                within = 0 <= (now - then).total_seconds() < 60.0
             except (OverflowError, ValueError):
                 within = False
             if within:
@@ -422,9 +437,18 @@ class AlertManager:
             seen = [
                 str(item) for item in state.get("seen", []) if isinstance(item, str)
             ]
+            alerted = [
+                str(item) for item in state.get("alerted", []) if isinstance(item, str)
+            ]
             seen = self._prune_seen(seen, timestamp)
-            if dedupe_key in seen:
+            # ``alerted`` is the permanent backfill guard: window pruning
+            # (and the \"seen\" ring cap) must never let a replayed historical
+            # ledger event be delivered a second time.
+            if dedupe_key in seen or dedupe_key in alerted:
                 state["duplicates"] = _safe_int(state.get("duplicates", 0)) + 1
+                if dedupe_key not in alerted:
+                    alerted.append(dedupe_key)
+                state["alerted"] = alerted[-_MAX_ALERTED:]
                 self._save_state(state)
                 return AlertDelivery(
                     event=event_name,
@@ -495,6 +519,12 @@ class AlertManager:
                 record["delivery_errors"] = list(errors)
             seen.append(dedupe_key)
             state["seen"] = seen[-_MAX_SEEN:]
+            if dedupe_key not in alerted:
+                # Keep a permanent record so later backfill replays (which
+                # arrive after the window and ring cap have forgotten the
+                # key) stay deduped without re-delivery.
+                alerted.append(dedupe_key)
+            state["alerted"] = alerted[-_MAX_ALERTED:]
             recent.append(timestamp)
             state["recent"] = recent[-_MAX_SEEN:]
             if destinations:

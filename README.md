@@ -95,7 +95,9 @@ the environment and are never written to config, state, or logs.
   failure cap.
 - **Verified commits** — verification is fail-closed: `verify: true` with empty
   `verify_commands` fails instead of committing. Commits happen only on the
-  task branch and stage only task-owned paths.
+  task branch and stage only task-owned paths; unchanged pre-existing
+  dirty/untracked files are left out even when staged during the task (for
+  example by a harness running `git add -A`).
 - **Git and push safety** — protected baseline branches (`main`/`master`) are
   refused unless `AUTOPILOT_ALLOW_PROTECTED_BRANCH=1` is set explicitly; the task branch is checked out/created
   before work; pushes require explicit opt-in, never force-push, and a push

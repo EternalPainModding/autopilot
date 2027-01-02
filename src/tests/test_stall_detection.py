@@ -31,6 +31,7 @@ from autopilot.harness.adapter import (
     HarnessStatus,
 )
 from autopilot.harness.opencode import OpenCodeHarness
+from autopilot.supervisor.stall import workspace_fingerprint
 from autopilot.supervisor import (
     RunOutcome,
     StallDetector,
@@ -143,6 +144,84 @@ def _make_supervisor(tmp: Path, task: Task, harness, **kwargs):
         **kwargs,
     )
     return supervisor, queue, store, ledger
+
+
+class WorkspaceFingerprintTests(unittest.TestCase):
+    def test_excludes_entire_subtrees(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "work"
+            state = root / "state"
+            work.mkdir()
+            state.mkdir()
+            (work / "a.txt").write_text("a", encoding="utf-8")
+            (state / "state.json").write_text("{}", encoding="utf-8")
+            before = workspace_fingerprint(root, exclude_paths=[state])
+            (state / "state.json").write_text(
+                '{"current_task": "x"}', encoding="utf-8"
+            )
+            self.assertEqual(workspace_fingerprint(root, exclude_paths=[state]), before)
+            self.assertNotEqual(workspace_fingerprint(root), before)
+
+    def test_symlink_loop_does_not_raise(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "a").symlink_to("b")
+            (root / "b").symlink_to("a")
+            (root / "keep.txt").write_text("keep", encoding="utf-8")
+            before = workspace_fingerprint(root, exclude_paths=[root / "state"])
+            self.assertTrue(before)
+            # A loop is not an exclusion target and must not crash pruning.
+            self.assertEqual(
+                workspace_fingerprint(root, exclude_paths=[root / "a"]), before
+            )
+
+    def test_excludes_single_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "keep.txt").write_text("keep", encoding="utf-8")
+            (root / "state.json").write_text("{}", encoding="utf-8")
+            before = workspace_fingerprint(
+                root, exclude_paths=[root / "state.json"]
+            )
+            (root / "state.json").write_text(
+                '{"current_task": "x"}', encoding="utf-8"
+            )
+            self.assertEqual(
+                workspace_fingerprint(root, exclude_paths=[root / "state.json"]),
+                before,
+            )
+            # Relative paths resolve against the workspace root as well.
+            before_relative = workspace_fingerprint(
+                root, exclude_paths=["state.json"]
+            )
+            (root / "state.json").write_text("changed", encoding="utf-8")
+            self.assertEqual(
+                workspace_fingerprint(root, exclude_paths=["state.json"]),
+                before_relative,
+            )
+            # Negative control: without the exclusion the change is visible.
+            self.assertNotEqual(workspace_fingerprint(root), before_relative)
+
+    def test_relative_paths_and_nested_excludes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pkg").mkdir()
+            (root / "pkg" / "state").mkdir()
+            (root / "pkg" / "keep.txt").write_text("keep", encoding="utf-8")
+            before = workspace_fingerprint(
+                root, exclude_paths=["pkg/state"]
+            )
+            (root / "pkg" / "state" / "x").write_text(
+                "changing", encoding="utf-8"
+            )
+            self.assertEqual(
+                workspace_fingerprint(root, exclude_paths=["pkg/state"]), before
+            )
+            (root / "pkg" / "added.txt").write_text("new", encoding="utf-8")
+            self.assertNotEqual(
+                workspace_fingerprint(root, exclude_paths=["pkg/state"]), before
+            )
 
 
 class StallDetectorUnitTests(unittest.TestCase):

@@ -52,8 +52,11 @@ def record_stop_effect(
     """Write the canonical STOP state and ledger effect (shared by CLI/TUI)."""
     text = str(reason or "stop requested").strip() or "stop requested"
 
-    active_states = {"claimed", "running", "verifying"}
-    terminal_states = {"done"}
+    # Only *queued* tasks are marked stopped (matches apply_stop's message and
+    # Queue.honor_stop). Active tasks run to completion; failed/blocked/verified
+    # tasks keep their state and last_error so the resume path cannot resurrect
+    # them past the retry policy or the explicit `autopilot retry` control path.
+    queued_states = {"pending", "ready"}
 
     def mutate(existing: dict[str, Any]) -> dict[str, Any]:
         existing.update(
@@ -70,7 +73,7 @@ def record_stop_effect(
                 if not isinstance(entry, dict):
                     continue
                 state = str(entry.get("state") or "")
-                if state in active_states or state in terminal_states:
+                if state not in queued_states:
                     continue
                 entry["state"] = "stopped"
                 entry["last_error"] = text
@@ -82,7 +85,7 @@ def record_stop_effect(
                 if not isinstance(entry, dict):
                     continue
                 state = str(entry.get("state") or "")
-                if state in active_states or state in terminal_states:
+                if state not in queued_states:
                     continue
                 entry["state"] = "stopped"
                 entry["last_error"] = text
@@ -296,7 +299,7 @@ def apply_retry_blocked(
             message="retry refused: STOP is active; clear STOP first",
             task_id=task_id,
         )
-    outcome: dict[str, Any] = {"requeued": [], "skipped": []}
+    outcome: dict[str, Any] = {"requeued": [], "skipped": [], "target_found": False}
 
     def mutate(state: dict[str, Any]) -> dict[str, Any] | None:
         tasks = state.get("tasks")
@@ -317,6 +320,7 @@ def apply_retry_blocked(
             if task_id is not None:
                 if entry_id != task_id:
                     continue
+                outcome["target_found"] = True
                 if current not in explicit_eligible:
                     outcome["skipped"].append(f"{entry_id}:{current}")
                     continue
@@ -348,7 +352,9 @@ def apply_retry_blocked(
     store.update(mutate)
     requeued = outcome["requeued"]
     if not requeued:
-        if task_id is not None and outcome["skipped"]:
+        if task_id is not None and not outcome.get("target_found"):
+            message = f"retry refused: task {task_id} not found in state"
+        elif task_id is not None and outcome["skipped"]:
             message = (
                 f"retry refused: task {task_id} is "
                 f"{outcome['skipped'][0].split(':', 1)[-1]}, not blocked/failed"

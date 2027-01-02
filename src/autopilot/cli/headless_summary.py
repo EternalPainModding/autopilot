@@ -13,18 +13,14 @@ from pathlib import Path
 from typing import Any
 
 from autopilot.core.ledger import Ledger, cost_summary, scrub
-from autopilot.core.state import StateStore, health_snapshot, stall_status
-
-_ACTIVE = frozenset({"claimed", "running", "verifying"})
-_TERMINAL = frozenset(
-    {
-        "completed",
-        "partial_failure",
-        "stopped_after_boundary",
-        "stopped",
-        "stalled",
-        "cost_stopped",
-    }
+from autopilot.core.state import (
+    StateStore,
+    current_task_id,
+    health_snapshot,
+    resolved_status,
+    stall_status,
+    state_read_error,
+    task_entries,
 )
 
 
@@ -60,9 +56,10 @@ def summarize_state_dir(state_dir: Path) -> dict[str, Any]:
     state_dir = Path(state_dir)
     store = StateStore(state_dir)
     state = store.read_state()
+    state_error = state_read_error(state_dir)
     events = [scrub(event) for event in Ledger(store.ledger_path).read_all()]
-    raw_tasks = state.get("tasks")
-    tasks = [scrub(t) for t in raw_tasks if isinstance(t, dict)] if isinstance(raw_tasks, list) else []
+    raw_tasks = task_entries(state)
+    tasks = [scrub(t) for t in raw_tasks if isinstance(t, dict)]
     providers = _rows(state.get("providers"))
     if not providers:
         seen: set[str] = set()
@@ -105,32 +102,36 @@ def summarize_state_dir(state_dir: Path) -> dict[str, Any]:
     stop_reason = str(state.get("stop_reason") or "")
     if stop_requested and not stop_reason:
         stop_reason = store.stop_reason() or "stop requested"
-    active = any(str(task.get("state", "")) in _ACTIVE for task in tasks)
-    running = bool(state.get("running"))
     raw_status = str(state.get("status") or "")
-    if stop_requested:
-        status = "stopped"
-    elif raw_status in {"stalled", "cost_stopped"}:
-        status = raw_status
-    elif active or running:
-        status = "running"
-    elif raw_status in _TERMINAL:
-        status = raw_status
-    else:
-        status = "idle"
+    status = (
+        "degraded"
+        if state_error
+        else resolved_status(state, stop_requested=stop_requested)
+    )
     stall = stall_status(state, events)
-    health = health_snapshot(state, events, stop_requested=stop_requested)
+    health = health_snapshot(
+        state,
+        events,
+        stop_requested=stop_requested,
+        degraded=bool(state_error),
+        issues=("state_unreadable",) if state_error else (),
+    )
     cost = cost_summary(events)
     return {
         "repo": str(state.get("repo") or "<your-repo>"),
         "branch": str(state.get("branch") or "<branch>"),
         "mode": str(state.get("mode") or "batch"),
+        "endless_phase": (
+            scrub(state.get("endless_phase"))
+            if isinstance(state.get("endless_phase"), dict)
+            else None
+        ),
         "status": status,
         "supervisor_status": raw_status or "idle",
         "stop_requested": stop_requested,
         "stop_reason": stop_reason,
-        "current_task": (
-            str(state["current_task"]) if state.get("current_task") else None
+        "current_task": current_task_id(
+            state, stop_requested=stop_requested
         ),
         "stop_after": (
             str(state["stop_after"]) if state.get("stop_after") is not None else None

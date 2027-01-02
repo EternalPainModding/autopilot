@@ -635,6 +635,8 @@ def build_app(
                 detail_open=self.detail_open,
                 ledger_scroll=self._ledger_scroll,
                 width=self._header_width(),
+                body_width=self._body_width(),
+                footer_width=self._footer_width(),
                 height=self._terminal_height() or None,
             )
 

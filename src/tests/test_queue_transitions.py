@@ -117,6 +117,95 @@ class QueueTransitionTests(unittest.TestCase):
         with self.assertRaises(StopRequested):
             queue.claim("a")
 
+    def test_honor_stop_leaves_non_queued_tasks_untouched(self):
+        # A pause must not touch tasks that are not queued: failing a
+        # fail-fast task and blocking an exhausted one, then verifying one,
+        # must survive honor_stop with state and last_error intact. Only the
+        # queued (pending/ready) tasks are marked stopped.
+        queue = _queue(
+            Task(id="queued"),
+            Task(id="failfast"),
+            Task(id="exhausted", retries=0),
+            Task(id="verified"),
+        )
+        queue.claim("failfast")
+        queue.start("failfast")
+        queue.fail("failfast", "harness_failed:auth", retry=False)
+        queue.claim("exhausted")
+        queue.start("exhausted")
+        queue.fail("exhausted", "harness_failed:boom")
+        self.assertEqual(queue.get("exhausted").state, TaskState.BLOCKED)
+        queue.claim("verified")
+        queue.start("verified")
+        queue.begin_verification("verified")
+        queue.mark_verified("verified")
+        stopped = queue.honor_stop("operator stop")
+        self.assertEqual(stopped, 1)
+        self.assertEqual(queue.get("queued").state, TaskState.STOPPED)
+        self.assertEqual(queue.get("queued").last_error, "operator stop")
+        self.assertEqual(queue.get("failfast").state, TaskState.FAILED)
+        self.assertEqual(queue.get("failfast").last_error, "harness_failed:auth")
+        self.assertEqual(queue.get("exhausted").state, TaskState.BLOCKED)
+        self.assertEqual(queue.get("exhausted").last_error, "retries_exhausted")
+        self.assertEqual(queue.get("verified").state, TaskState.VERIFIED)
+
+    def test_stop_resume_cycle_does_not_resurrect_failed_or_blocked(self):
+        # Restore turns every stopped task back into a ready one, so stopping
+        # a non-queued task would silently resurrect it past the retry policy.
+        # A full stop/resume cycle must leave fail-fast and exhausted-retry
+        # tasks unclaimable and must not stamp them with the stop reason.
+        queue = _queue(
+            Task(id="queued"),
+            Task(id="failfast"),
+            Task(id="exhausted", retries=0),
+        )
+        queue.claim("failfast")
+        queue.start("failfast")
+        queue.fail("failfast", "harness_failed:auth", retry=False)
+        queue.claim("exhausted")
+        queue.start("exhausted")
+        queue.fail("exhausted", "harness_failed:boom")
+        queue.honor_stop("maintenance")
+        resumed = _queue(
+            Task(id="queued"),
+            Task(id="failfast"),
+            Task(id="exhausted", retries=0),
+        )
+        resumed.restore_state(queue.snapshot())
+        self.assertEqual(resumed.get("queued").state, TaskState.READY)
+        self.assertIsNone(resumed.get("queued").last_error)
+        self.assertEqual(resumed.get("failfast").state, TaskState.FAILED)
+        self.assertEqual(
+            resumed.get("failfast").last_error, "harness_failed:auth"
+        )
+        self.assertEqual(resumed.get("exhausted").state, TaskState.BLOCKED)
+        self.assertEqual(resumed.get("exhausted").last_error, "retries_exhausted")
+        self.assertEqual(resumed.get("failfast").attempts, 1)
+        # The resurrected tasks are not claimable; only the queued one is.
+        self.assertEqual(
+            [task.id for task in resumed.ready_tasks()], ["queued"]
+        )
+
+    def test_restore_state_clears_stop_stamp_on_resume(self):
+        # The stop reason stamped when a queued task was marked stopped is a
+        # pause record, not an error of the task: resuming must clear it so
+        # read-only projections do not report a healthy task as failed.
+        queue = _queue(Task(id="a"))
+        queue.honor_stop("maintenance")
+        resumed = _queue(Task(id="a"))
+        resumed.restore_state(queue.snapshot())
+        self.assertEqual(resumed.get("a").state, TaskState.READY)
+        self.assertIsNone(resumed.get("a").last_error)
+        # A non-stopped task keeps its error record through restore.
+        failed = _queue(Task(id="b"))
+        failed.claim("b")
+        failed.start("b")
+        failed.fail("b", "harness_failed:auth", retry=False)
+        restored = _queue(Task(id="b"))
+        restored.restore_state(failed.snapshot())
+        self.assertEqual(restored.get("b").state, TaskState.FAILED)
+        self.assertEqual(restored.get("b").last_error, "harness_failed:auth")
+
     def test_stop_flag_on_claim(self):
         queue = _queue(Task(id="a"))
         with self.assertRaises(StopRequested):

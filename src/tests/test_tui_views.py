@@ -388,6 +388,53 @@ class TuiSnapshotTests(unittest.TestCase):
             self.assertIn("stall_task        : t1", body)
             self.assertIn("stop_reason       : stall:t1", body)
 
+    def test_status_failures_only_list_failure_states(self):
+        # A task may legitimately carry a last_error without being failed
+        # (e.g. the transient "stale_lease_recovered" stamp on a recovered
+        # ready task, or a stop stamp). The Status view failures section must
+        # list only tasks whose state is actually failed/blocked/stalled.
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            store = StateStore(state_dir)
+            store.save(
+                {
+                    "status": "running",
+                    "running": True,
+                    "tasks": [
+                        {
+                            "id": "recovered",
+                            "state": "ready",
+                            "attempts": 1,
+                            "last_error": "stale_lease_recovered",
+                        },
+                        {
+                            "id": "done-task",
+                            "state": "done",
+                            "attempts": 1,
+                            "last_error": "leftover record",
+                        },
+                        {
+                            "id": "really-failed",
+                            "state": "failed",
+                            "attempts": 1,
+                            "last_error": "harness_failed:boom",
+                        },
+                        {
+                            "id": "blocked-task",
+                            "state": "blocked",
+                            "attempts": 1,
+                            "last_error": "retries_exhausted",
+                        },
+                    ],
+                }
+            )
+            projection = load_projection(state_dir)
+            body = render_view(View.STATUS, projection)
+            self.assertNotIn("failure_recovered", body)
+            self.assertNotIn("failure_done-task", body)
+            self.assertIn("failure_really-failed", body)
+            self.assertIn("failure_blocked-task", body)
+
     def test_signature_and_live_projection_refresh(self):
         with tempfile.TemporaryDirectory() as tmp:
             state_dir = Path(tmp)

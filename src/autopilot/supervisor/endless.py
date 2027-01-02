@@ -11,6 +11,7 @@ supervisor modules only; no provider/TUI/legacy imports.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import tempfile
@@ -19,9 +20,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from autopilot.core.errors import ConfigError
 from autopilot.core.ledger import redact_text
 from autopilot.core.models import Task
-from autopilot.core.registry import EndlessConfig, RegistryDefaults
+from autopilot.core.registry import (
+    EndlessConfig,
+    RegistryDefaults,
+    parse_endless_models,
+)
 from .stall import parse_stall_policy
 
 _DEFAULT_THEMES: tuple[tuple[str, str], ...] = (
@@ -174,6 +180,7 @@ class EndlessRoundSpec:
     stall_seconds: float | None
     stall_policy: str | None
     stall_windows: int | None
+    verify_timeout_seconds: float | None = None
     fallback_model: str | None = None
 
     def to_task(self) -> Task:
@@ -193,6 +200,7 @@ class EndlessRoundSpec:
             stall_seconds=self.stall_seconds,
             stall_policy=self.stall_policy,
             stall_windows=self.stall_windows,
+            verify_timeout_seconds=self.verify_timeout_seconds,
             extra={
                 "endless_round": self.round_number,
                 "endless_theme": self.theme_slug,
@@ -200,34 +208,165 @@ class EndlessRoundSpec:
         )
 
 
-def _coerce_bool(value: Any, default: bool) -> bool:
+def _repo_optional_text(value: Any, field_name: str) -> str | None:
+    """Trim a repo-entry string; empty means unset, non-strings are errors."""
     if value is None:
-        return default
+        return None
+    if not isinstance(value, str):
+        raise ConfigError(f"endless: repo entry {field_name} must be a string")
+    return value.strip() or None
+
+
+def _repo_bool(value: Any, field_name: str) -> bool:
+    """Strict boolean for an endless repo-entry policy key.
+
+    Mirrors the registry parser: booleans, 0/1, and true/false word forms are
+    accepted; other numbers, containers, and typos fail closed instead of
+    silently coercing to truthy/falsy.
+    """
     if isinstance(value, bool):
         return value
-    text = str(value).strip().lower()
-    if text in {"true", "yes", "1", "on"}:
-        return True
-    if text in {"false", "no", "0", "off"}:
-        return False
-    return default
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in {"true", "yes", "1", "on"}:
+            return True
+        if text in {"false", "no", "0", "off"}:
+            return False
+    raise ConfigError(f"endless: repo entry {field_name} must be a boolean")
 
 
-def _coerce_commands(value: Any) -> tuple[str, ...]:
+def _repo_commands(value: Any, field_name: str) -> tuple[str, ...]:
+    """Strict parse a repo-entry verify_commands value (string or list)."""
     if value is None:
         return ()
     if isinstance(value, str):
-        return (value,) if value.strip() else ()
+        text = value.strip()
+        return (text,) if text else ()
     if isinstance(value, (list, tuple)):
-        result: list[str] = []
+        commands: list[str] = []
         for item in value:
-            if item is None or isinstance(item, (dict, list, tuple)):
+            if item is None:
                 continue
+            if isinstance(item, (dict, list, tuple)):
+                raise ConfigError(
+                    f"endless: repo entry {field_name} entries must be strings"
+                )
             text = str(item).strip()
             if text:
-                result.append(text)
-        return tuple(result)
-    return ()
+                commands.append(text)
+        return tuple(commands)
+    raise ConfigError(f"endless: repo entry {field_name} must be a string or list")
+
+
+def _repo_timeout(value: Any, field_name: str) -> float:
+    """Strict finite positive verification budget for a repo entry."""
+    if isinstance(value, bool):
+        raise ConfigError(f"endless: repo entry {field_name} must be a number")
+    try:
+        timeout = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ConfigError(f"endless: repo entry {field_name} must be a number") from exc
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ConfigError(f"endless: repo entry {field_name} must be finite and > 0")
+    return timeout
+
+
+def _repo_setting(
+    repo_entry: Mapping[str, Any],
+    key: str,
+    *,
+    endless_value: Any,
+    default_value: Any,
+    coerce: Callable[[Any, str], Any],
+) -> Any:
+    """Resolve repo entry > endless level > defaults, with unset as a value.
+
+    An explicit null (or an empty string/list for text/command settings) means
+    "unset" and falls through to the endless level, then defaults, matching the
+    documented repo > endless > defaults precedence instead of silently
+    jumping straight to defaults. Programmatic EndlessConfigs are validated
+    here too, so malformed values fail closed before any paid attempt.
+    """
+
+    def resolve_tier(index: int) -> Any:
+        if index == 0:
+            if key not in repo_entry:
+                return resolve_tier(1)
+            raw: Any = repo_entry[key]
+            from_repo = True
+        elif index == 1:
+            raw = endless_value
+            from_repo = False
+        else:
+            raw = default_value
+            from_repo = False
+        if raw is None:
+            if index == 0:
+                return resolve_tier(1)
+            if index == 1:
+                return resolve_tier(2)
+            return None
+        field_name = (
+            f"endless: repo entry {key}" if from_repo else f"endless: {key}"
+        )
+        value = coerce(raw, field_name)
+        if value is None or (isinstance(value, tuple) and not value):
+            # Empty text/list is "unset" as well; keep walking down. The
+            # defaults tier is final even when empty (e.g. default command
+            # list or budget), matching the previous resolve semantics.
+            if index == 0:
+                return resolve_tier(1)
+            if index == 1:
+                return resolve_tier(2)
+            return value
+
+        return value
+
+    return resolve_tier(0)
+
+
+def _resolve_stall_policy(
+    repo_entry: Mapping[str, Any],
+    endless_extra: Mapping[str, Any],
+    default_value: Any,
+) -> str | None:
+    """Resolve the round stall policy with programmatic-input validation.
+
+    The YAML parser rejects booleans/numbers/containers and unknown policy
+    names at load time and normalizes blank text to unset. A programmatic
+    ``EndlessConfig`` must not bypass that: ``None`` and blank strings are the
+    documented unset sentinel and fall through (repo entry > endless level >
+    defaults), while every other non-string or unknown name is a ConfigError
+    instead of silently selecting a lower-precedence policy or letting
+    ``parse_stall_policy`` substitute its ``stop_process_group`` default.
+    """
+
+    def coerce(value: Any, field_name: str) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ConfigError(
+                f"endless: {field_name} must be a string naming a stall policy"
+            )
+        text = value.strip()
+        if not text:
+            return None
+        parse_stall_policy(text)
+        return text
+
+    for source_name, source in (
+        ("repo entry", repo_entry),
+        ("endless level", endless_extra),
+    ):
+        for key in ("stall_policy", "stall_action"):
+            if key not in source:
+                continue
+            value = coerce(source[key], f"endless: {source_name} {key}")
+            if value is not None:
+                return value
+    return coerce(default_value, "endless default stall_policy")
 
 
 def _theme_for(
@@ -258,24 +397,107 @@ def _theme_for(
     return slug, text
 
 
+def _parse_endless_stall_seconds(
+    value: Any, field_name: str
+) -> float | None:
+    """Validate a resolved stall window (repo/endless/defaults source).
+
+    ``None`` stays unset. Mirrors the parse-time rules so a malformed value can
+    never silently fall back to a lower-precedence stall setting.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ConfigError(f"{field_name} must be a number")
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ConfigError(f"{field_name} must be a number") from exc
+    if not math.isfinite(number) or number < 0:
+        raise ConfigError(f"{field_name} must be finite and >= 0")
+    return number
+
+
+def _parse_endless_stall_windows(value: Any, field_name: str) -> int | None:
+    """Validate a resolved stall-window count (>= 1)."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ConfigError(f"{field_name} must be an integer")
+    if isinstance(value, float) and not value.is_integer():
+        raise ConfigError(f"{field_name} must be an integer")
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ConfigError(f"{field_name} must be an integer") from exc
+    if number < 1:
+        raise ConfigError(f"{field_name} must be >= 1")
+    return number
+
+
+def _parse_endless_retries(value: Any, field_name: str) -> int:
+    """Validate a resolved retry budget (integer >= 0).
+
+    Mirrors the parse-time rules (booleans and non-integral floats rejected,
+    numeric strings accepted) so a malformed value can never be silently
+    truncated or clamped to 0. ``None`` means "unset" and resolves to 0.
+    """
+    if value is None:
+        return 0
+    if isinstance(value, bool):
+        raise ConfigError(f"{field_name} must be an integer")
+    if isinstance(value, float) and not value.is_integer():
+        raise ConfigError(f"{field_name} must be an integer")
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ConfigError(f"{field_name} must be an integer") from exc
+    if number < 0:
+        raise ConfigError(f"{field_name} must be >= 0")
+    return number
+
+
 def _model_for(
-    endless: EndlessConfig, repo_entry: Mapping[str, Any], theme_entry: Any, round_number: int
+    repo_entry: Mapping[str, Any],
+    theme_entry: Any,
+    round_number: int,
+    *,
+    endless_model: str | None,
+    endless_models: tuple[str, ...] | None,
 ) -> str | None:
     if isinstance(theme_entry, Mapping) and theme_entry.get("model"):
-        value = str(theme_entry["model"]).strip()
+        value = theme_entry["model"]
+        if not isinstance(value, str):
+            raise ConfigError("endless: theme model must be a string")
+        value = value.strip()
         if value:
             return value
     if repo_entry.get("model"):
         value = str(repo_entry["model"]).strip()
         if value:
             return value
-    models = endless.extra.get("models")
-    if isinstance(models, (list, tuple)) and models:
-        candidate = models[(round_number - 1) % len(models)]
-        value = str(candidate).strip() if candidate is not None else ""
-        if value:
-            return value
-    return endless.model
+    if endless_models:
+        # Programmatic configs are normalized by resolve_round_spec; parsed
+        # configs already have them validated, so this loop is a last-resort
+        # defense against an extra that bypassed parsing.
+        for index, candidate in enumerate(endless_models):
+            if not isinstance(candidate, str) or not candidate.strip():
+                raise ConfigError(
+                    f"endless: models entry {index} must be a non-empty string"
+                )
+        candidate = endless_models[(round_number - 1) % len(endless_models)]
+        if candidate.strip():
+            return candidate.strip()
+    return endless_model
+
+
+def _resolve_endless_models(
+    endless_extra: Mapping[str, Any],
+) -> tuple[str, ...] | None:
+    """Validate/read the endless-level model rotation from mapping extras."""
+    if "models" not in endless_extra:
+        return None
+    return parse_endless_models(endless_extra["models"], "endless: models")
 
 
 def resolve_round_spec(
@@ -290,56 +512,145 @@ def resolve_round_spec(
     if not endless.repos:
         raise ValueError("endless: no repos configured")
     repo_entry = dict(endless.repos[(round_number - 1) % len(endless.repos)])
-    repo_raw = str(repo_entry.get("repo") or ".")
+    # Programmatic EndlessConfigs bypass the YAML parser, so their ``extra``
+    # must still be a mapping. A non-mapping either raises a bare TypeError or
+    # is silently ignored for endless-level models/stall overrides, so fail
+    # closed here with the same ConfigError the parser produces for malformed
+    # registry values.
+    if not isinstance(endless.extra, Mapping):
+        raise ConfigError(
+            "endless: extra must be a mapping of override names to values"
+        )
+    endless_extra = endless.extra
+    # Validate the endless-level verification budget up front: a malformed
+    # programmatic value must fail closed even when a repo entry would
+    # override it, matching the YAML parser's load-time rejection.
+    endless_verify_timeout = endless_extra.get("verify_timeout_seconds")
+    if endless_verify_timeout is not None:
+        _repo_timeout(
+            endless_verify_timeout, "endless: verify_timeout_seconds"
+        )
+    # Defense in depth for programmatic EndlessConfigs: endless-level model
+    # and harness must be strings (or unset); silently stringifying a mapping
+    # or list here would send the run to a bogus model/harness.
+    for field, value in (("model", endless.model), ("harness", endless.harness)):
+        if value is not None and not isinstance(value, str):
+            raise ConfigError(f"endless: {field} must be a string")
+    endless_model = endless.model.strip() or None if isinstance(endless.model, str) else None
+    endless_harness = (
+        endless.harness.strip() or None if isinstance(endless.harness, str) else None
+    )
+    # Programmatic EndlessConfig defense in depth: normalise the repo-entry
+    # overrides so malformed values fail closed before theme/model selection
+    # (the YAML parser also validates them; explicit null/empty stays unset).
+    for text_field in ("model", "branch", "harness", "fallback_model"):
+        if text_field in repo_entry:
+            repo_entry[text_field] = _repo_optional_text(
+                repo_entry[text_field], f"endless: repo entry {text_field}"
+            )
+    repo_raw = repo_entry.get("repo")
+    if repo_raw is None:
+        # Programmatic EndlessConfigs may omit it; parsed entries are required
+        # to carry a non-empty string here (see _parse_endless).
+        repo_raw = "."
+    elif not isinstance(repo_raw, str) or not repo_raw.strip():
+        raise ConfigError(
+            "endless: repo entry 'repo' must be a non-empty string "
+            f"(round {round_number})"
+        )
     repo_path = Path(repo_raw).expanduser()
     repo_str = str(repo_path)
     label = str(repo_entry.get("label") or repo_path.name or repo_str)
+    endless_models = _resolve_endless_models(endless_extra)
     theme_entry = (
         endless.themes[(round_number - 1) % len(endless.themes)]
         if endless.themes
         else None
     )
     theme_slug, theme_text = _theme_for(endless, repo_entry, round_number)
-    model = _model_for(endless, repo_entry, theme_entry, round_number)
-    branch = repo_entry.get("branch") or defaults.branch
-    harness = repo_entry.get("harness") or endless.harness or defaults.harness
-    verify_commands = (
-        _coerce_commands(repo_entry.get("verify_commands"))
-        or endless.verify_commands
-        or defaults.verify_commands
+    model = _model_for(
+        repo_entry,
+        theme_entry,
+        round_number,
+        endless_model=endless_model,
+        endless_models=endless_models,
     )
-    commit_required = _coerce_bool(
-        repo_entry.get("commit_required", endless.commit_required),
-        bool(defaults.commit_required),
+    branch = _repo_setting(
+        repo_entry,
+        "branch",
+        endless_value=None,
+        default_value=defaults.branch,
+        coerce=_repo_optional_text,
     )
-    verify_value = repo_entry.get("verify", endless.verify)
-    verify: bool | str = defaults.verify if verify_value is None else verify_value
-    if isinstance(verify, str):
-        lowered = verify.strip().lower()
-        if lowered in {"true", "yes", "1", "on"}:
-            verify = True
-        elif lowered in {"false", "no", "0", "off"}:
-            verify = False
-    retries = repo_entry.get("retries", endless.retries)
-    if retries is None:
-        retries = defaults.retries
-    try:
-        retries_int = max(0, int(retries))
-    except (TypeError, ValueError, OverflowError):
-        retries_int = 0
-    stall_seconds = repo_entry.get("stall_seconds", defaults.stall_seconds)
-    try:
-        stall_seconds_float = float(stall_seconds) if stall_seconds is not None else None
-    except (TypeError, ValueError, OverflowError):
-        stall_seconds_float = None
-    stall_policy = repo_entry.get("stall_policy") or defaults.stall_policy
-    if stall_policy:
-        parse_stall_policy(stall_policy)
-    stall_windows = repo_entry.get("stall_windows", defaults.stall_windows)
-    try:
-        stall_windows_int = int(stall_windows) if stall_windows is not None else None
-    except (TypeError, ValueError, OverflowError):
-        stall_windows_int = None
+    harness = _repo_setting(
+        repo_entry,
+        "harness",
+        endless_value=endless_harness,
+        default_value=defaults.harness,
+        coerce=_repo_optional_text,
+    )
+    verify_commands = _repo_setting(
+        repo_entry,
+        "verify_commands",
+        endless_value=endless.verify_commands,
+        default_value=defaults.verify_commands,
+        coerce=_repo_commands,
+    )
+    commit_required = _repo_setting(
+        repo_entry,
+        "commit_required",
+        endless_value=endless.commit_required,
+        default_value=bool(defaults.commit_required),
+        coerce=_repo_bool,
+    )
+    verify = _repo_setting(
+        repo_entry,
+        "verify",
+        endless_value=endless.verify,
+        default_value=defaults.verify,
+        coerce=_repo_bool,
+    )
+    retries = _repo_setting(
+        repo_entry,
+        "retries",
+        endless_value=endless.retries,
+        default_value=defaults.retries,
+        coerce=lambda value, field: _parse_endless_retries(value, field),
+    )
+    # Stall settings resolve repo entry > endless level > defaults, matching
+    # the precedence used for verify_commands/harness/retries. The endless
+    # level lives in EndlessConfig.extra (validated at parse time).
+    stall_seconds = _repo_setting(
+        repo_entry,
+        "stall_seconds",
+        endless_value=endless_extra.get("stall_seconds"),
+        default_value=defaults.stall_seconds,
+        coerce=_parse_endless_stall_seconds,
+    )
+    stall_policy = _resolve_stall_policy(
+        repo_entry, endless_extra, defaults.stall_policy
+    )
+    stall_windows = _repo_setting(
+        repo_entry,
+        "stall_windows",
+        endless_value=endless_extra.get("stall_windows"),
+        default_value=defaults.stall_windows,
+        coerce=_parse_endless_stall_windows,
+    )
+    verify_timeout_seconds = _repo_setting(
+        repo_entry,
+        "verify_timeout_seconds",
+        endless_value=endless_verify_timeout,
+        default_value=defaults.verify_timeout_seconds,
+        coerce=_repo_timeout,
+    )
+    fallback_model = _repo_setting(
+        repo_entry,
+        "fallback_model",
+        endless_value=endless_extra.get("fallback_model"),
+        default_value=defaults.fallback_model,
+        coerce=_repo_optional_text,
+    )
     memory_path = memory_path_for(state_dir)
     memory_tail = read_memory_tail(state_dir)
     base_prompt = repo_entry.get("prompt")
@@ -359,7 +670,6 @@ def resolve_round_spec(
             "and never bypass STOP, cost caps, or push policy.",
         ]
     )
-    fallback = repo_entry.get("fallback_model") or defaults.fallback_model
     return EndlessRoundSpec(
         round_number=round_number,
         task_id=f"endless-{round_number:04d}",
@@ -373,11 +683,12 @@ def resolve_round_spec(
         verify_commands=tuple(verify_commands),
         commit_required=commit_required,
         verify=verify,
-        retries=retries_int,
-        stall_seconds=stall_seconds_float,
+        retries=retries,
+        stall_seconds=stall_seconds,
         stall_policy=str(stall_policy) if stall_policy else None,
-        stall_windows=stall_windows_int,
-        fallback_model=str(fallback) if fallback else None,
+        stall_windows=stall_windows,
+        verify_timeout_seconds=verify_timeout_seconds,
+        fallback_model=str(fallback_model) if fallback_model else None,
     )
 
 

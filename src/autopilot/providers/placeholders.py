@@ -66,10 +66,21 @@ def resolve_env_placeholders(
     if isinstance(value, str):
         return resolve_placeholders_text(value, source, context=context)
     if isinstance(value, Mapping):
-        return {
-            key: resolve_env_placeholders(item, source, context=context)
-            for key, item in value.items()
-        }
+        # Mapping keys participate in placeholder resolution too: providers and
+        # profiles can be named with {env:...} placeholders, and keeping the raw
+        # key would leave the resolved registry entry unreachable (and skip
+        # secret masking for its values).
+        resolved: dict[Any, Any] = {}
+        for key, item in value.items():
+            resolved_key = key
+            if isinstance(key, str):
+                resolved_key = resolve_env_placeholders(
+                    key, source, context=context
+                )
+            resolved[resolved_key] = resolve_env_placeholders(
+                item, source, context=context
+            )
+        return resolved
     if isinstance(value, list):
         return [
             resolve_env_placeholders(item, source, context=context) for item in value

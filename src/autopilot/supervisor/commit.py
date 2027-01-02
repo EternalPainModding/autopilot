@@ -10,6 +10,7 @@ provider/harness implementations or legacy code.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import signal
 import subprocess
@@ -61,13 +62,20 @@ class PushResult:
 
 
 def _git(
-    workspace: Path, *args: str, timeout_s: float | None = None
+    workspace: Path,
+    *args: str,
+    timeout_s: float | None = None,
+    literal_pathspecs: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     argv = ["git", *args]
     timeout = GIT_TIMEOUT_S if timeout_s is None else float(timeout_s)
     env = dict(os.environ)
     # Never let git block on an interactive terminal/credential prompt.
     env["GIT_TERMINAL_PROMPT"] = "0"
+    if literal_pathspecs:
+        # A produced path may legitimately start with ":"; git interprets it as
+        # pathspec magic otherwise.
+        env["GIT_LITERAL_PATHSPECS"] = "1"
     if subprocess.run is not _ORIGINAL_SUBPROCESS_RUN:
         # Keep callers/tests that intercept subprocess.run working while still
         # enforcing the timeout contract.
@@ -267,15 +275,133 @@ def ensure_task_branch(
     return BranchResult(ok=True, branch=requested, created=created)
 
 
-def _dirty_fingerprints(workspace: Path) -> dict[str, str]:
-    """Snapshot dirty/untracked paths with a content fingerprint each."""
+def _tracks_file_modes(workspace: Path) -> bool:
+    """Whether this git records the executable bit (core.fileMode)."""
+    completed = _git(workspace, "config", "--get", "core.fileMode")
+    value = (completed.stdout or "").strip()
+    if completed.returncode != 0 or not value:
+        # unset: enabled by default on POSIX, disabled on Windows.
+        return os.name != "nt"
+    return value.lower() not in {"false", "0", "no", "off"}
+
+
+def _mode_deltas(workspace: Path) -> dict[str, str]:
+    """Tracked paths whose working-tree mode differs from the index.
+
+    ``git status``'s porcelain output does not expose modes, and the content
+    fingerprint used to hide chmod-only task work. Geometry here comes from
+    ``git diff --raw`` so the marker reflects exactly what git will commit.
+    """
+    completed = _git(workspace, "diff", "--raw", "-z")
+    if completed.returncode != 0:
+        return {}
+    tokens = (completed.stdout or "").split("\0")
+    deltas: dict[str, str] = {}
+    index = 0
+    while index < len(tokens):
+        header = tokens[index]
+        index += 1
+        if not header.startswith(":"):
+            continue
+        parts = header[1:].split(" ")
+        if len(parts) < 5:
+            continue
+        old_mode, new_mode, _old_sha, _new_sha, status = parts[:5]
+        path = tokens[index] if index < len(tokens) else ""
+        index += 1
+        if status[0] in {"R", "C"} and index < len(tokens):
+            index += 1  # -z puts the source path after the destination
+        if old_mode != new_mode:
+            deltas[path] = f"{old_mode}->{new_mode}"
+    return deltas
+
+
+def _index_mode_deltas(workspace: Path) -> dict[str, str]:
+    """Tracked paths whose *index* mode differs from HEAD.
+
+    ``git status`` compares the index with the worktree and hides modes, so a
+    mode-only change staged on top of an already-staged rename can leave the
+    rename status unchanged while the destination's executable bit moved.
+    Comparing the index with HEAD makes that staged mode delta part of the
+    fingerprint baseline instead of an invisible no-op.
+    """
+    completed = _git(workspace, "diff", "--cached", "--raw", "-z", "HEAD")
+    if completed.returncode != 0:
+        return {}
+    tokens = (completed.stdout or "").split("\0")
+    deltas: dict[str, str] = {}
+    index = 0
+    while index < len(tokens):
+        header = tokens[index]
+        index += 1
+        if not header.startswith(":"):
+            continue
+        parts = header[1:].split(" ")
+        if len(parts) < 5:
+            continue
+        old_mode, new_mode, _old_sha, _new_sha, status = parts[:5]
+        path = tokens[index] if index < len(tokens) else ""
+        index += 1
+        if status[0] in {"R", "C"}:
+            # Diff-vs-HEAD renames carry the source in the header and the
+            # destination in the following NUL token; key the delta by the
+            # path whose mode the index actually owns.
+            if index < len(tokens):
+                path = tokens[index]
+                index += 1
+        if old_mode != new_mode:
+            deltas[path] = f"{old_mode}->{new_mode}"
+    return deltas
+
+
+def _path_fingerprint(
+    workspace: Path,
+    path: str,
+    status: str,
+    track_modes: bool,
+) -> str:
+    """Describe one git status path, including content, mode, and absence."""
+    fingerprint = status
+    target = workspace / path
+    try:
+        if target.is_symlink():
+            fingerprint += ":link:" + os.readlink(target)
+        elif target.is_file():
+            digest = hashlib.sha256()
+            with target.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(65536), b""):
+                    digest.update(chunk)
+            fingerprint += ":sha256:" + digest.hexdigest()
+        elif target.exists():
+            fingerprint += ":exists"
+        else:
+            fingerprint += ":missing"
+        if status == "??" and track_modes:
+            # Untracked files carry no index mode, but git records the
+            # worktree executable bit when the task adds them.
+            stat = target.stat()
+            fingerprint += (
+                ":mode:"
+                + ("100755" if stat.st_mode & 0o100 else "100644")
+            )
+    except OSError:
+        fingerprint += ":unreadable"
+    return fingerprint
+
+
+def _dirty_entries_with_renames(
+    workspace: Path,
+) -> tuple[dict[str, str], list[tuple[str, str]]]:
+    """Return dirty fingerprints plus rename destinations to their sources."""
     workspace = Path(workspace)
     completed = _git(workspace, "status", "--porcelain=v1", "-z", "-uall")
     if completed.returncode != 0:
-        return {}
+        return {}, []
+    track_modes = _tracks_file_modes(workspace)
     raw = completed.stdout or ""
     tokens = raw.split("\0")
     entries: dict[str, str] = {}
+    renames: list[tuple[str, str]] = []
     index = 0
     while index < len(tokens):
         token = tokens[index]
@@ -287,34 +413,150 @@ def _dirty_fingerprints(workspace: Path) -> dict[str, str]:
         status = token[:2]
         path = token[3:]
         # Renames/copies include the original path as the next NUL token.
+        source = ""
         if status[0] in {"R", "C"} or status[1] in {"R", "C"}:
-            index += 1
-        fingerprint = status
-        target = workspace / path
-        try:
-            if target.is_symlink():
-                fingerprint += ":link:" + os.readlink(target)
-            elif target.is_file():
-                digest = hashlib.sha256()
-                with target.open("rb") as handle:
-                    for chunk in iter(lambda: handle.read(65536), b""):
-                        digest.update(chunk)
-                fingerprint += ":sha256:" + digest.hexdigest()
-            elif target.exists():
-                fingerprint += ":exists"
-            else:
-                fingerprint += ":missing"
-        except OSError:
-            fingerprint += ":unreadable"
-        entries[path] = fingerprint
+            if index < len(tokens):
+                source = tokens[index]
+                index += 1
+        entries[path] = _path_fingerprint(
+            workspace, path, status, track_modes
+        )
+        if status[0] == "R" and source:
+            # Keep the deleted source in the snapshot. Its fingerprint uses
+            # the index-side rename status only: folding in the destination's
+            # worktree status would make the source look task-owned just
+            # because the agent edited the renamed file, even before the
+            # destination itself is considered.
+            entries[source] = _path_fingerprint(
+                workspace, source, status[0] + " ", track_modes
+            )
+            renames.append((path, source))
+    if track_modes:
+        for path, delta in _mode_deltas(workspace).items():
+            if path in entries:
+                entries[path] += f":mode:{delta}"
+        for path, delta in _index_mode_deltas(workspace).items():
+            if path in entries:
+                entries[path] += f":imode:{delta}"
+    return entries, renames
+
+
+def _dirty_fingerprints(workspace: Path) -> dict[str, str]:
+    """Snapshot dirty/untracked paths with a content fingerprint each.
+
+    Fingerprints include mode deltas when git tracks them so a chmod-only task
+    change (including on an already-dirty file) is not mistaken for no work.
+    """
+    entries, _renames = _dirty_entries_with_renames(Path(workspace))
     return entries
 
 
+_INDEX_SNAPSHOT_KEY = "\x00index"
+_STAGED_SNAPSHOT_KEY = "\x00staged"
+_CONTENT_SNAPSHOT_KEY = "\x00contents"
+
+
+def _worktree_signature(workspace: Path, path: str) -> str:
+    """Content and mode identity of a path as it exists in the worktree.
+
+    Commit attribution compares this status-independent signature so a
+    pre-existing untracked or dirty file that is only staged during a task
+    (for example by a harness running ``git add -A``) is not mistaken for
+    task-owned work. Missing paths compare as ``missing``, which lets the
+    deletion/ghost logic below still apply.
+    """
+    target = workspace / path
+    try:
+        if target.is_symlink():
+            return "link:" + os.readlink(target)
+        if target.is_file():
+            digest = hashlib.sha256()
+            with target.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(65536), b""):
+                    digest.update(chunk)
+            mode = "100755" if target.stat().st_mode & 0o100 else "100644"
+            return "sha256:" + digest.hexdigest() + ":mode:" + mode
+        if target.exists():
+            return "exists"
+    except OSError:
+        return "unreadable"
+    return "missing"
+
+
+def _worktree_signatures(workspace: Path, paths) -> dict[str, str]:
+    return {path: _worktree_signature(workspace, path) for path in paths}
+
+
+def _index_paths(workspace: Path) -> set[str]:
+    """Return paths present in git's index (including staged new files)."""
+    completed = _git(workspace, "ls-files", "-z")
+    if completed.returncode != 0:
+        return set()
+    return {part for part in completed.stdout.split("\0") if part}
+
+
+def _index_snapshot_marker(paths: set[str]) -> str:
+    """Encode a pre-task index path set as a newline-safe JSON array.
+
+    Paths can contain newlines, so the set must not be rejoined with "\n":
+    the parser would split a single path into several and mistake a
+    pre-existing staged-then-deleted entry for a task ghost (or vice versa).
+    """
+    return json.dumps(sorted(paths))
+
+
+def _parse_index_snapshot_marker(marker: str) -> set[str]:
+    """Decode a pre-task index path set (new JSON array or legacy newline form)."""
+    try:
+        decoded = json.loads(marker)
+    except (TypeError, ValueError):
+        decoded = None
+    if isinstance(decoded, list) and all(isinstance(part, str) for part in decoded):
+        return set(decoded)
+    # Legacy snapshots joined paths with newlines; kept so in-memory snapshots
+    # produced by older code still match the intended pre-existing index.
+    return {line for line in marker.split("\n") if line}
+
+
+def _staged_diff_paths(workspace: Path) -> set[str]:
+    """Paths whose index entry differs from HEAD (pre-existing staged work)."""
+    completed = _git(
+        workspace, "diff", "--name-only", "-z", "--cached", "HEAD", "--"
+    )
+    if completed.returncode != 0:
+        # Unborn HEAD or a failed diff: no pre-existing staged entry to
+        # protect, and committing cannot clobber a HEAD blob.
+        return set()
+    return {part for part in completed.stdout.split("\0") if part}
+
+
 def pre_task_snapshot(workspace: Path) -> dict[str, str]:
-    """Capture dirty/untracked workspace paths before a harness runs."""
+    """Capture dirty/untracked workspace paths before a harness runs.
+
+    Also records the pre-task index path set under a reserved key so a path
+    the task staged and deleted can be distinguished from a pre-existing
+    index entry that was deleted in the worktree.
+    """
     if not is_git_workspace(Path(workspace)):
         return {}
-    return _dirty_fingerprints(Path(workspace))
+    entries = _dirty_fingerprints(Path(workspace))
+    entries[_INDEX_SNAPSHOT_KEY] = _index_snapshot_marker(_index_paths(Path(workspace)))
+    entries[_STAGED_SNAPSHOT_KEY] = _index_snapshot_marker(
+        _staged_diff_paths(Path(workspace))
+    )
+    # The porcelain statuses above change when only the index side moves
+    # (untracked -> staged, unstaged -> staged). Keep a status-independent
+    # worktree signature so attribution can tell that apart from real edits.
+    signature_paths = [
+        path
+        for path in entries
+        if path not in (_INDEX_SNAPSHOT_KEY, _CONTENT_SNAPSHOT_KEY)
+    ]
+    entries[_CONTENT_SNAPSHOT_KEY] = json.dumps(
+        _worktree_signatures(Path(workspace), signature_paths),
+        sort_keys=True,
+    )
+    return entries
 
 
 def _relative_exclude_prefixes(
@@ -356,22 +598,118 @@ def _is_excluded_path(path: str, prefixes: tuple[str, ...]) -> bool:
     return False
 
 
+def _tracked_in_head(workspace: Path, path: str) -> bool:
+    """Whether git still tracks ``path`` in HEAD."""
+    completed = _git(workspace, "cat-file", "-e", f"HEAD:{path}")
+    return completed.returncode == 0
+
+
 def task_produced_paths(
     workspace: Path,
     pre_snapshot: dict[str, str] | None,
     *,
     exclude_paths: tuple[Path | str, ...] = (),
 ) -> list[str]:
-    """Return paths changed/created during the task, excluding state dirs."""
-    current = _dirty_fingerprints(Path(workspace))
-    before = pre_snapshot or {}
+    """Return paths changed/created during the task, excluding state dirs.
+
+    A path missing from the worktree is only committable when HEAD still
+    tracks it (a deletion). An index-only ghost -- staged in the index but
+    absent from the worktree and never in HEAD, such as a new file the task
+    staged and then deleted -- cannot be committed and would otherwise make
+    the commit pathspec fail, dropping unrelated task changes. Task-
+    introduced ghosts are also removed from the index so the worktree/index
+    stay consistent; pre-existing index entries are left untouched. Staged
+    renames (``git mv``) contribute the deleted source so the commit records
+    the rename instead of leaving its deletion staged. A rename is included
+    when the task owns its destination (the source is then in HEAD for a real
+    rename, so the commit records both halves); an untouched pre-existing
+    staged rename stays out of the commit.
+    """
+    current, renames = _dirty_entries_with_renames(Path(workspace))
+    before = dict(pre_snapshot or {})
+    index_marker = before.pop(_INDEX_SNAPSHOT_KEY, None)
+    content_marker = before.pop(_CONTENT_SNAPSHOT_KEY, None)
+    staged_marker = before.pop(_STAGED_SNAPSHOT_KEY, None)
+    pre_index = _parse_index_snapshot_marker(index_marker) if index_marker is not None else set()
+    pre_staged = (
+        _parse_index_snapshot_marker(staged_marker)
+        if isinstance(staged_marker, str)
+        else set()
+    )
+    current_index: set[str] | None = None
+    content_before: dict[str, str] = {}
+    if content_marker is not None:
+        try:
+            decoded = json.loads(content_marker)
+        except (TypeError, ValueError):
+            decoded = {}
+        if isinstance(decoded, dict):
+            content_before = {
+                str(path): str(signature)
+                for path, signature in decoded.items()
+                if isinstance(signature, str)
+            }
     prefixes = _relative_exclude_prefixes(workspace, exclude_paths)
     produced: list[str] = []
     for path, fingerprint in sorted(current.items()):
         if _is_excluded_path(path, prefixes):
             continue
         if path not in before or before[path] != fingerprint:
+            # A path present before the task with identical worktree content
+            # and mode but a different porcelain status was only staged (or
+            # unstaged) during the task. That is pre-existing user work, not
+            # task output, so leave it out of the commit.
+            if (
+                path in before
+                and path in content_before
+                and content_before[path].startswith(("sha256:", "link:"))
+                and _worktree_signature(workspace, path) == content_before[path]
+            ):
+                continue
+            target = workspace / path
+            if not (target.exists() or target.is_symlink()):
+                if not _tracked_in_head(workspace, path):
+                    if path not in pre_index:
+                        # Introduced by the task (staged and then deleted, or
+                        # otherwise indexed without a pre-existing index
+                        # entry): drop the stale index entry so the commit
+                        # and the index stay consistent.
+                        _git(
+                            workspace,
+                            "reset",
+                            "-q",
+                            "--",
+                            path,
+                            literal_pathspecs=True,
+                        )
+                    # else: pre-existing index entry (the task did not stage
+                    # it); leave it untouched even when the worktree copy is
+                    # gone.
+                    continue
+                if path in pre_staged:
+                    # The index still holds a pre-existing staged entry and
+                    # the worktree copy is missing, so the task did not stage
+                    # a removal here. `git commit --only <path>` would commit
+                    # the deletion from the worktree and overwrite that index
+                    # entry, dropping the staged blob; exclude the path and
+                    # let the operator resolve the conflict explicitly.
+                    if current_index is None:
+                        current_index = _index_paths(workspace)
+                    if path in current_index:
+                        continue
             produced.append(path)
+    # A staged rename is committed when its destination is task-owned so the
+    # commit records the rename instead of committing just the destination
+    # and leaving the deletion (of the old path and of a pre-existing rename)
+    # behind. An index-only source -- a brand-new file the task staged and
+    # then renamed -- is not tracked in HEAD and must not become a commit
+    # pathspec.
+    produced_set = set(produced)
+    for destination, source in renames:
+        if destination not in produced_set or source in produced_set:
+            continue
+        if _tracked_in_head(workspace, source):
+            produced.append(source)
     return produced
 
 
@@ -432,12 +770,33 @@ def commit_verified_work(
             reason=branch_problem,
         )
     head = current_head(workspace)
+    exclude: list[Path | str] = []
+    if state_dir is not None:
+        exclude.append(Path(state_dir))
+    if active_policy.state_dir is not None:
+        exclude.append(Path(active_policy.state_dir))
     if head is not None and head != base_head:
-        return CommitResult(
-            commit_present=True,
-            sha=head,
-            reason="harness_commit_detected",
-        )
+        if base_head is None or pre_snapshot is None:
+            # The base is unknown (or no snapshot exists), so a HEAD move
+            # cannot be tied to this task; stay conservative and report the
+            # harness commit as the task's result.
+            return CommitResult(
+                commit_present=True,
+                sha=head,
+                reason="harness_commit_detected",
+            )
+        # A harness commit is evidence that the agent committed something, but
+        # not that it committed every task-owned path: `git commit -am` leaves
+        # new untracked files behind.  Commit those files on top instead of
+        # reporting success and dropping them.
+        if not task_produced_paths(
+            workspace, pre_snapshot, exclude_paths=tuple(exclude)
+        ):
+            return CommitResult(
+                commit_present=True,
+                sha=head,
+                reason="harness_commit_detected",
+            )
     unmerged = _git(workspace, "ls-files", "-u")
     if unmerged.returncode != 0:
         return CommitResult(
@@ -455,11 +814,6 @@ def commit_verified_work(
             sha=head,
             reason="no_changes_to_commit",
         )
-    exclude: list[Path | str] = []
-    if state_dir is not None:
-        exclude.append(Path(state_dir))
-    if active_policy.state_dir is not None:
-        exclude.append(Path(active_policy.state_dir))
     paths = task_produced_paths(
         workspace, pre_snapshot, exclude_paths=tuple(exclude)
     )
@@ -470,14 +824,45 @@ def commit_verified_work(
             reason="no_task_changes_to_commit",
         )
     # Stage only the selected task-owned paths; never a blind `git add -A`.
-    added = _git(workspace, "add", "--", *paths)
-    if added.returncode != 0:
-        return CommitResult(
-            commit_present=False,
-            reason=f"git_add_failed:{added.stderr.strip()[:200]}",
+    # Missing paths (deletions, and the source half of a staged rename) are
+    # deliberately not passed to `git add`: git reports no matching files for
+    # a path deleted in the index, and `git commit --only` records the
+    # deletion from the pathspec itself. Pathspecs are literal so a task-owned
+    # file such as ":colon.txt" is matched by name rather than treated as
+    # pathspec magic.
+    add_paths = [
+        path
+        for path in paths
+        if (workspace / path).exists() or (workspace / path).is_symlink()
+    ]
+    if add_paths:
+        added = _git(
+            workspace,
+            "add",
+            "--",
+            *add_paths,
+            literal_pathspecs=True,
         )
+        if added.returncode != 0:
+            return CommitResult(
+                commit_present=False,
+                reason=f"git_add_failed:{added.stderr.strip()[:200]}",
+            )
     message = f"autopilot: {task.id} {task.title}".strip()
-    committed = _git(workspace, "commit", "-m", message)
+    # Commit only the task paths: plain `git commit` would sweep any
+    # pre-existing staged changes into the task commit, while `--only`
+    # commits the paths from the worktree and leaves other index entries
+    # staged.
+    committed = _git(
+        workspace,
+        "commit",
+        "-m",
+        message,
+        "--only",
+        "--",
+        *paths,
+        literal_pathspecs=True,
+    )
     if committed.returncode != 0:
         return CommitResult(
             commit_present=False,

@@ -35,7 +35,9 @@ v0.2.1 addresses the P0/P1/P2/P3 findings:
   `{env:NAME}` provider/profile values are not persisted into `state.json`.
 - **Cost cap:** unknown pre-claim estimates are non-fatal by default;
   `AUTOPILOT_COST_CAP_REQUIRE_ESTIMATE=1` opts into fail-closed blocking. The
-  cap is enforced on reported cost.
+  cap is enforced on reported cost; spend already over the cap is enforced
+  pre-claim, so a cost-blocked task is not re-claimed for another paid
+  attempt.
 - **First run:** installer runs an `opencode` preflight; `install.sh --dry-run`
   works without PyYAML or `.venv`; docs standardize on `.venv/bin/autopilot`
   and `autopilot run`; missing harness binary is exit `2`; `autopilot run`
@@ -94,8 +96,8 @@ v0.2.1 addresses the P0/P1/P2/P3 findings:
 ## Validation evidence (local/CI)
 
 - Unit/integration suite: `PYTHONPATH=src .venv/bin/python -m unittest discover -s src/tests`
-  (386 tests, OK, zero skips with `.venv`; system Python without Textual skips
-  the optional Textual tests, 21 skips).
+  (593 tests, OK, zero skips with `.venv`; system Python without Textual skips
+  the optional Textual tests, 23 skips).
 - Release gate: `bin/autopilot-check` -> `GATE: ALL GREEN` (15 steps:
   `import`, `lockfile`, `supervision-config`, `unit`, `cli-help`, `cli-dryrun`,
   `cli-run`, `state-assert`, `watchdog-check`, `health-endpoint`, `check-list`,

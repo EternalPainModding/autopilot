@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import textwrap
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -21,7 +22,15 @@ from pathlib import Path
 from typing import Any
 
 from autopilot.core.ledger import Ledger, cost_summary, scrub
-from autopilot.core.state import StateStore, health_snapshot, stall_status
+from autopilot.core.state import (
+    StateStore,
+    current_task_id,
+    health_snapshot,
+    resolved_status,
+    stall_status,
+    state_read_error,
+    task_entries,
+)
 from .config import load_tui_config
 from .keymap import KEYMAP, VIEW_LABELS, VIEW_ORDER, View
 from .theme import ascii_enabled, high_contrast_enabled, monochrome_enabled
@@ -108,16 +117,6 @@ def _ascii_sanitize(text: str) -> str:
 _ACTIVE = frozenset({"claimed", "running", "verifying"})
 _DONE = frozenset({"done", "completed"})
 _LEDGER_WINDOW = 50
-_TERMINAL_STATUSES = frozenset(
-    {
-        "completed",
-        "partial_failure",
-        "stopped_after_boundary",
-        "stopped",
-        "stalled",
-        "cost_stopped",
-    }
-)
 
 
 def _safe_int(value: Any, default: int = 0) -> int:
@@ -139,6 +138,38 @@ def _safe_float(value: Any) -> float | None:
     if not math.isfinite(number):
         return None
     return number
+
+
+def _cost_number(value: Any) -> float:
+    """Parse a cost amount without hiding infinity from the display.
+
+    ``_safe_float`` treats inf/nan as missing, which turned a summed overflow
+    into a misleading ``0.0000`` header and ``nan%`` shares.  Costs are
+    formatted explicitly instead so finite-but-huge aggregates stay visible.
+    """
+    if isinstance(value, bool):
+        return 0.0
+    try:
+        return float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+
+
+def _format_usd(value: Any) -> str:
+    number = _cost_number(value)
+    if math.isnan(number):
+        return "nan"
+    if math.isinf(number):
+        return "inf" if number > 0 else "-inf"
+    return f"{number:.4f}"
+
+
+def _cost_share(row_total: float, grand_total: float) -> str:
+    if not math.isfinite(row_total) or not math.isfinite(grand_total):
+        return "—"
+    if grand_total <= 0:
+        return "0%"
+    return f"{row_total / grand_total * 100.0:.0f}%"
 
 
 # Friendly, consistent empty states shared by the plain and Textual renderers.
@@ -639,6 +670,7 @@ class Projection:
     alerts: dict[str, Any] = field(default_factory=dict)
     supervision: dict[str, Any] = field(default_factory=dict)
     endless: dict[str, Any] = field(default_factory=dict)
+    endless_phase: dict[str, Any] | None = None
     banner_enabled: bool = False
     high_contrast: bool = False
     monochrome: bool = False
@@ -654,6 +686,11 @@ class Projection:
             "repo": self.repo,
             "branch": self.branch,
             "mode": self.mode,
+            "endless_phase": (
+                dict(self.endless_phase)
+                if self.endless_phase is not None
+                else None
+            ),
             "status": self.status,
             "supervisor_status": self.supervisor_status,
             "stop_requested": self.stop_requested,
@@ -834,22 +871,7 @@ def _load_alerts(
 
 def _state_file_error(state_dir: Path) -> str:
     """Read-only corrupt-state detection for a clear TUI error state."""
-    path = Path(state_dir) / "state.json"
-    if not path.exists():
-        return ""
-    try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, RecursionError):
-        return (
-            "state.json is corrupt or unreadable — repair the file or "
-            "rebuild from the ledger with 'autopilot run --rebuild-state'"
-        )
-    if not isinstance(parsed, dict):
-        return (
-            "state.json is not a JSON object — repair the file or "
-            "rebuild from the ledger with 'autopilot run --rebuild-state'"
-        )
-    return ""
+    return state_read_error(state_dir)
 
 
 def load_projection(
@@ -878,10 +900,8 @@ def load_projection(
     ascii_mode = ascii_enabled(
         env, configured=bool(tui_options.get("ascii", False))
     )
-    raw_tasks = state.get("tasks")
-    tasks: list[dict[str, Any]] = []
-    if isinstance(raw_tasks, list):
-        tasks = [scrub(t) for t in raw_tasks if isinstance(t, dict)]
+    raw_tasks = task_entries(state)
+    tasks: list[dict[str, Any]] = [scrub(t) for t in raw_tasks if isinstance(t, dict)]
     raw_providers = state.get("providers")
     providers = _safe_rows(raw_providers)
     if not providers:
@@ -896,22 +916,20 @@ def load_projection(
     stop_reason = state_stop_reason or stop_file_reason
     if stop_requested and not stop_reason:
         stop_reason = "stop requested"
-    active = any(str(task.get("state", "")) in _ACTIVE for task in tasks)
-    running = bool(state.get("running"))
     raw_status = str(state.get("status") or "")
-    if stop_requested:
-        status = "stopped"
-    elif raw_status in {"stalled", "cost_stopped"}:
-        status = raw_status
-    elif active or running:
-        status = "running"
-    elif raw_status in _TERMINAL_STATUSES:
-        status = raw_status
-    else:
-        status = "idle"
+    running = bool(state.get("running"))
+    status = (
+        "degraded"
+        if state_error
+        else resolved_status(state, stop_requested=stop_requested)
+    )
     stall = stall_status(state, events)
     health = health_snapshot(
-        state, events, stop_requested=stop_requested
+        state,
+        events,
+        stop_requested=stop_requested,
+        degraded=bool(state_error),
+        issues=("state_unreadable",) if state_error else (),
     )
     alerts = _load_alerts(state_dir, tui_config["alerts"]["log_file"])
     supervision = {
@@ -935,6 +953,12 @@ def load_projection(
         ],
     }
     endless = state.get("endless") if isinstance(state.get("endless"), dict) else {}
+    endless_phase_raw = state.get("endless_phase")
+    endless_phase = (
+        scrub(endless_phase_raw)
+        if isinstance(endless_phase_raw, dict)
+        else None
+    )
     return Projection(
         state_dir=state_dir,
         repo=str(state.get("repo") or "<your-repo>"),
@@ -945,8 +969,8 @@ def load_projection(
         running=running,
         stop_requested=stop_requested,
         stop_reason=stop_reason,
-        current_task=(
-            str(state["current_task"]) if state.get("current_task") else None
+        current_task=current_task_id(
+            state, stop_requested=stop_requested
         ),
         stop_after=(
             str(state["stop_after"]) if state.get("stop_after") is not None else None
@@ -961,6 +985,7 @@ def load_projection(
         alerts=alerts,
         supervision=supervision,
         endless=dict(endless),
+        endless_phase=endless_phase,
         banner_enabled=bool(banner),
         high_contrast=high_contrast,
         monochrome=monochrome,
@@ -971,17 +996,237 @@ def load_projection(
     )
 
 
+import unicodedata
+from typing import Any
+
+_ZWJ = "\u200d"
+_VS16 = "\ufe0f"
+_KEYCAP = "\u20e3"
+_KEYCAP_BASES = frozenset("0123456789#*")
+_EMOJI_MODIFIER_RANGE = (0x1F3FB, 0x1F3FF)
+_RI_RANGE = (0x1F1E6, 0x1F200)
+# Emoji-capable rune ranges (including text-default Presentation forms that
+# only widen when followed by VS16 or a ZWJ sequence).
+_EMOJI_RANGES = (
+    (0x00A9, 0x00AE),
+    (0x203C, 0x203D),
+    (0x2049, 0x2049),
+    (0x2122, 0x2122),
+    (0x2139, 0x2139),
+    (0x2600, 0x27BF),
+    (0x2B00, 0x2BFF),
+    (0x1F000, 0x1FAFF),
+)
+
+
+def _east_asian_width(char: str) -> str:
+    return unicodedata.east_asian_width(char)
+
+
+def _in_emojis_ranges(codepoint: int) -> bool:
+    return any(
+        low <= codepoint <= high for low, high in _EMOJI_RANGES
+    )
+
+
+def _is_emoji_modifier(char: str) -> bool:
+    return _EMOJI_MODIFIER_RANGE[0] <= ord(char) <= _EMOJI_MODIFIER_RANGE[1]
+
+
+def _is_regional_indicator(char: str) -> bool:
+    return _RI_RANGE[0] <= ord(char) <= _RI_RANGE[1]
+
+
+def _is_text_presentation_emoji(char: str) -> bool:
+    """Emoji-capable code points that default to single-width text glyphs."""
+    codepoint = ord(char)
+    return (
+        unicodedata.category(char) == "So"
+        and _in_emojis_ranges(codepoint)
+        and not (_east_asian_width(char) in ("W", "F"))
+    )
+
+
+def _is_emoji_base(char: str) -> bool:
+    return _in_emojis_ranges(ord(char))
+
+
+def _is_emoji_sequence_char(char: str) -> bool:
+    return _is_emoji_base(char) or _is_regional_indicator(char)
+
+
+def _iter_clusters(text: str):
+    """Yield grapheme-ish clusters (base + marks/VS16/modifiers/joiners).
+
+    Truncation must not split half of a double-width emoji or keycap sequence,
+    so clipping works on cluster boundaries using ``_display_width``.
+    """
+    index = 0
+    length = len(text)
+    while index < length:
+        start = index
+        index += 1
+        while index < length:
+            char = text[index]
+            category = unicodedata.category(char)
+            if category in ("Mn", "Me", "Cf"):
+                if (
+                    char == _ZWJ
+                    and index + 1 < length
+                    and (
+                        _is_emoji_base(text[index + 1])
+                        or _is_regional_indicator(text[index + 1])
+                    )
+                ):
+                    index += 2
+                    continue
+                index += 1
+                continue
+            if char == _VS16 or _is_emoji_modifier(char):
+                index += 1
+                continue
+            break
+        yield text[start:index]
+
+
+def _prefix_to_width(text: str, limit: int) -> str:
+    """Whole grapheme clusters whose total display width fits ``limit``."""
+    out: list[str] = []
+    used = 0
+    for cluster in _iter_clusters(text):
+        cluster_width = _display_width(cluster)
+        if used + cluster_width > limit:
+            break
+        out.append(cluster)
+        used += cluster_width
+    return "".join(out)
+
+
+def _clip_to_display_width(text: str, width: int) -> str:
+    return _prefix_to_width(text, width)
+
+
+def _display_width(text: str) -> int:
+    """Return the number of terminal cells ``text`` occupies.
+
+    ``len`` counts code points, which disagrees with real terminals for
+    East Asian wide glyphs (CJK, Hangul, kana), emoji, and zero-width
+    combining sequences.  This small helper keeps headless renderers aligned
+    with Rich/Textual (which measure cells) without adding a dependency.
+    """
+    width = 0
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        category = unicodedata.category(char)
+        if category in ("Mn", "Me", "Cf"):
+            # Combining marks, variation selectors, ZWJ, and other format
+            # characters occupy no cells of their own.
+            index += 1
+            continue
+        # Keycap sequences ("1\ufe0f\u20e3") render as one double-width glyph.
+        if (
+            char in _KEYCAP_BASES
+            and index + 2 < length
+            and text[index + 1] == _VS16
+            and text[index + 2] == _KEYCAP
+        ):
+            width += 2
+            index += 3
+            continue
+        # Regional-indicator pairs render as a single flag glyph.
+        if (
+            _is_regional_indicator(char)
+            and index + 1 < length
+            and _is_regional_indicator(text[index + 1])
+        ):
+            width += 2
+            index += 2
+            continue
+        if _is_emoji_base(char) or _is_text_presentation_emoji(char):
+            # Consume an emoji sequence: optional VS16/skin-tone modifiers and
+            # ZWJ-joined emoji.  The whole sequence is one double-width glyph
+            # (or a single-width text glyph unless VS16/a joiner made it emoji).
+            cursor = index + 1
+            joined = False
+            saw_vs16 = False
+            while cursor < length:
+                nxt = text[cursor]
+                if nxt == _VS16:
+                    saw_vs16 = True
+                    cursor += 1
+                    continue
+                if _is_emoji_modifier(nxt):
+                    cursor += 1
+                    continue
+                if (
+                    nxt == _ZWJ
+                    and cursor + 1 < length
+                    and _is_emoji_sequence_char(text[cursor + 1])
+                ):
+                    joined = True
+                    cursor += 2
+                    continue
+                break
+            wide = (
+                _east_asian_width(char) in ("W", "F")
+                or saw_vs16
+                or joined
+            )
+            width += 2 if wide else 1
+            index = cursor
+            continue
+        width += 2 if _east_asian_width(char) in ("W", "F") else 1
+        index += 1
+    return width
+
+
+def _pad(text: str, width: int, align: str) -> str:
+    """Pad ``text`` to ``width`` *cells* for the given alignment."""
+    padding = width - _display_width(text)
+    if padding <= 0:
+        return text
+    if align == "right":
+        return " " * padding + text
+    if align == "center":
+        left = padding // 2
+        return " " * left + text + " " * (padding - left)
+    return text + " " * padding
+
+
 def _truncate(text: Any, width: int, *, ascii_mode: bool = False) -> str:
     """Clip text to ``width`` cells, marking truncation with an ellipsis."""
     value = str(text)
     if width <= 0:
         return ""
-    if len(value) <= width:
+    if _display_width(value) <= width:
         return value
     marker = "..." if ascii_mode else "…"
-    if width <= len(marker):
-        return value[:width]
-    return value[: width - len(marker)] + marker
+    marker_width = _display_width(marker)
+    if width <= marker_width:
+        # Too narrow for the ellipsis: clip whole cells instead of emitting a
+        # half-width marker.
+        return _clip_to_display_width(value, width)
+    limit = width - marker_width
+    return _prefix_to_width(value, limit) + marker
+
+
+def _split_token(text: str, width: int) -> tuple[str, str]:
+    out: list[str] = []
+    used = 0
+    length = 0
+    for cluster in _iter_clusters(text):
+        cluster_width = _display_width(cluster)
+        if out and used + cluster_width > width:
+            break
+        # Degenerate case: the first cluster is wider than the slot.  Keep it
+        # so splitting always makes progress (a 1-cell slot can't hold a wide
+        # glyph, but we avoid an infinite loop).
+        out.append(cluster)
+        used += cluster_width
+        length += len(cluster)
+    return "".join(out), text[length:]
 
 
 def _wrap_tokens(
@@ -990,23 +1235,26 @@ def _wrap_tokens(
     """Greedy word/token wrap; hard-splits tokens longer than ``width``."""
     if width is None or width <= 0:
         return [sep.join(tokens)]
+    sep_width = _display_width(sep)
     lines: list[str] = []
     current = ""
     for raw in tokens:
         token = str(raw)
         if not token:
             continue
-        while len(token) > width:
+        while _display_width(token) > width:
             if current:
                 lines.append(current)
                 current = ""
-            lines.append(token[:width])
-            token = token[width:]
+            chunk, token = _split_token(token, width)
+            lines.append(chunk)
         if not token:
             continue
         if not current:
             current = token
-        elif len(current) + len(sep) + len(token) <= width:
+        elif (
+            _display_width(current) + sep_width + _display_width(token) <= width
+        ):
             current = current + sep + token
         else:
             lines.append(current)
@@ -1018,7 +1266,7 @@ def _wrap_tokens(
 
 def _wrap_line(line: str, width: int | None) -> list[str]:
     """Wrap a single line without exceeding ``width`` cells."""
-    if width is None or width <= 0 or len(line) <= width:
+    if width is None or width <= 0 or _display_width(line) <= width:
         return [line]
     wrapper_width = max(4, width)
     wrapped = textwrap.wrap(
@@ -1030,7 +1278,17 @@ def _wrap_line(line: str, width: int | None) -> list[str]:
         replace_whitespace=False,
         drop_whitespace=True,
     )
-    return wrapped or [_truncate(line, width)]
+    # textwrap measures code points, so wide glyphs can push a line past the
+    # terminal width; hard-split those residuals by display width.
+    result: list[str] = []
+    for item in wrapped:
+        while _display_width(item) > width:
+            item, rest = _split_token(item, width)
+            result.append(item)
+            item = rest
+        if item:
+            result.append(item)
+    return result or [_truncate(line, width)]
 
 
 def _header_tokens(projection: Projection) -> list[str]:
@@ -1066,7 +1324,10 @@ def render_header(
     lines: list[str] = []
     if projection.banner_enabled:
         banner = ASCII_BANNER if projection.ascii_mode else BANNER
-        banner_width = max((len(line) for line in banner.splitlines()), default=0)
+        banner_width = max(
+            (_display_width(line) for line in banner.splitlines()),
+            default=0,
+        )
         if (
             (width is not None and banner_width > width)
             or (height is not None and height < COMPACT_HEIGHT)
@@ -1081,8 +1342,28 @@ def render_header(
         lines.append("  ".join(tokens))
     else:
         lines.extend(_wrap_tokens(tokens, width, sep="  "))
-    result = "\n".join(lines)
-    return _ascii_sanitize(result) if projection.ascii_mode else result
+    sanitized: list[str] = []
+    for line in lines:
+        cleaned = _display_text(
+            line,
+            ascii_mode=projection.ascii_mode,
+            flatten=False,
+        )
+        if width is None:
+            sanitized.extend(cleaned.split("\n"))
+        else:
+            # A multiline banner is already width-fit; wrapping its lines
+            # together would collapse them into one overly long paragraph.
+            for part in cleaned.split("\n"):
+                sanitized.extend(
+                    _hanging_wrap(
+                        part,
+                        width,
+                        first_prefix="",
+                        continuation_prefix="",
+                    )
+                )
+    return "\n".join(sanitized)
 
 
 def _header(projection: Projection) -> str:
@@ -1099,8 +1380,137 @@ def _clamp_selection(count: int, selection: int) -> int:
     return max(0, min(int(selection), count - 1))
 
 
-def _cell(value: Any) -> str:
-    return str(value).replace("\n", " ").replace("\r", " ")
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b(?:"
+    r"\[[0-?]*[ -/]*[@-~]"  # CSI sequences (colors, cursor movement, clears)
+    r"|\][^\x07\x1b]*(?:\x07|\x1b\\)"  # OSC sequences (clipboard, titles)
+    r"|[()#][0-9A-Za-z]"  # character-set designators
+    r"|[@-_]"
+    r")"
+)
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def _expand_tabstops(text: str, tab_size: int = 4) -> str:
+    """Expand tabs to spaces using terminal tab stops (no backslash escapes)."""
+    out: list[str] = []
+    column = 0
+    for char in text:
+        if char == "\t":
+            spaces = tab_size - (column % tab_size)
+            out.append(" " * spaces)
+            column += spaces
+        else:
+            out.append(char)
+            column += _display_width(char)
+    return "".join(out)
+
+
+def _display_text(
+    value: Any,
+    *,
+    ascii_mode: bool = False,
+    flatten: bool = True,
+) -> str:
+    """Sanitize free-form text before it reaches the terminal or a table.
+
+    Strips ANSI/OSC/control sequences (which can otherwise inject terminal
+    escapes such as clipboard writes or screen clears), expands tabs to
+    spaces so measurement matches terminal cells, and optionally flattens
+    newlines so a value cannot split a table row.  In ASCII mode decoration
+    glyphs are translated before widths are measured.
+    """
+    text = _ANSI_ESCAPE_RE.sub("", str(value))
+    text = _CONTROL_RE.sub(" ", text)
+    text = _expand_tabstops(text)
+    if flatten:
+        text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", " ")
+    else:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    if ascii_mode:
+        text = "".join(_ASCII_GLYPHS.get(char, char) for char in text)
+    return text
+
+
+def _last_error_suffix(task: dict[str, Any], raw: str) -> str:
+    """Return a failure suffix without duplicating the embedded detail.
+
+    ``failure_summary`` mirrors ``last_error`` detail, so appending both made
+    long errors appear twice in the queue and status views.
+    """
+    summary = failure_summary(task)
+    if not summary:
+        return ""
+    # Suppress only when the raw value already contains the rendered summary;
+    # otherwise the summary adds the human-readable label (for example
+    # "verify failed" for a raw "verify_failed:exit 1").
+    if summary in raw:
+        return ""
+    return f"  [{summary}]"
+
+
+def _hanging_wrap(
+    text: str,
+    width: int | None,
+    *,
+    first_prefix: str = "",
+    continuation_prefix: str = "",
+) -> list[str]:
+    """Wrap text with distinct indentation for the first and later lines."""
+    if width is None or width <= 0:
+        return [first_prefix + text]
+    first_width = _display_width(first_prefix)
+    continuation_width = _display_width(continuation_prefix)
+    inner = max(1, width - max(first_width, continuation_width))
+    wrapped = textwrap.wrap(
+        text,
+        width=inner,
+        break_long_words=True,
+        break_on_hyphens=False,
+        replace_whitespace=False,
+        drop_whitespace=True,
+    ) or [""]
+    chunks: list[str] = []
+    for part in wrapped:
+        while part:
+            if _display_width(part) <= inner:
+                chunks.append(part)
+                part = ""
+            else:
+                head, part = _split_token(part, inner)
+                chunks.append(head)
+    if not chunks:
+        return [first_prefix + text]
+    return [
+        (first_prefix if index == 0 else continuation_prefix) + chunk
+        for index, chunk in enumerate(chunks)
+    ]
+
+
+def _last_error_lines(
+    error: Any,
+    task: dict[str, Any] | None = None,
+    *,
+    width: int | None = None,
+    ascii_mode: bool = False,
+) -> list[str]:
+    """Format a task error as one or more wrapped lines without duplication."""
+    raw = str(error or "")
+    suffix = _last_error_suffix(task or {}, raw)
+    text = _display_text(raw, ascii_mode=ascii_mode, flatten=True)
+    if suffix:
+        text = _display_text(f"{text}{suffix}", ascii_mode=ascii_mode, flatten=True)
+    prefix = "      last_error: "
+    return _hanging_wrap(
+        text,
+        width,
+        first_prefix=prefix,
+        continuation_prefix=" " * len(prefix),
+    )
+
+
+def _cell(value: Any, *, ascii_mode: bool = False) -> str:
+    return _display_text(value, ascii_mode=ascii_mode, flatten=True)
 
 
 def _table_lines(
@@ -1124,11 +1534,11 @@ def _table_lines(
     if not rows:
         return []
     cols = len(headers)
-    widths = [len(str(header)) for header in headers]
-    clean_rows = [[_cell(cell) for cell in row] for row in rows]
+    widths = [_display_width(str(header)) for header in headers]
+    clean_rows = [[_cell(cell, ascii_mode=ascii_mode) for cell in row] for row in rows]
     for row in clean_rows:
         for index in range(min(cols, len(row))):
-            widths[index] = max(widths[index], len(row[index]))
+            widths[index] = max(widths[index], _display_width(row[index]))
     aligns = aligns or ["left"] * cols
 
     if max_width is not None and max_width > 0:
@@ -1145,12 +1555,12 @@ def _table_lines(
     ellipsis_ascii = ascii_mode
 
     def fit(value: Any, width: int, align: str) -> str:
-        text = _truncate(_cell(value), width, ascii_mode=ellipsis_ascii)
-        if align == "right":
-            return text.rjust(width)
-        if align == "center":
-            return text.center(width)
-        return text.ljust(width)
+        text = _truncate(
+            _cell(value, ascii_mode=ascii_mode),
+            width,
+            ascii_mode=ascii_mode,
+        )
+        return _pad(text, width, align)
 
     def join_cells(cells: list[str]) -> str:
         if cols <= 1:
@@ -1193,7 +1603,7 @@ def _table_lines(
         lines.append((prefix + join_cells(cells)).rstrip())
     if max_width is not None and max_width > 0:
         lines = [
-            line if len(line) <= max_width else _truncate(line, max_width, ascii_mode=ascii_mode)
+            line if _display_width(line) <= max_width else _truncate(line, max_width, ascii_mode=ascii_mode)
             for line in lines
         ]
     return lines
@@ -1308,13 +1718,14 @@ def _queue_body(
     task = projection.tasks[selection]
     error = task.get("last_error")
     if error:
-        summary = failure_summary(task)
-        suffix = f"  [{summary}]" if summary else ""
-        error_line = f"      last_error: {error}{suffix}"
-        if width is None:
-            lines.append(error_line)
-        else:
-            lines.extend(_wrap_line(error_line, width))
+        lines.extend(
+            _last_error_lines(
+                error,
+                task,
+                width=width,
+                ascii_mode=projection.ascii_mode,
+            )
+        )
     return lines
 
 
@@ -1482,15 +1893,15 @@ def _cost_body(
     cost = projection.cost or cost_summary([])
     rows = _cost_rows(projection.events)
     selection = _clamp_selection(len(rows), selection)
-    reported = _safe_float(cost.get("reported_usd", 0.0)) or 0.0
-    estimated = _safe_float(cost.get("estimated_usd", 0.0)) or 0.0
+    reported = _cost_number(cost.get("reported_usd", 0.0))
+    estimated = _cost_number(cost.get("estimated_usd", 0.0))
     total = reported + estimated
     lines = [
         _view_title(View.COST),
         "",
-        f"  reported_usd : {reported:.4f}",
-        f"  estimated_usd: {estimated:.4f}",
-        f"  total_usd    : {total:.4f}",
+        f"  reported_usd : {_format_usd(reported)}",
+        f"  estimated_usd: {_format_usd(estimated)}",
+        f"  total_usd    : {_format_usd(total)}",
         f"  unknown      : {cost.get('unknown_count', 0)}",
         f"  blocked      : {cost.get('blocked_count', 0)}",
         "",
@@ -1507,14 +1918,14 @@ def _cost_body(
         table_rows: list[list[Any]] = []
         for index, row in enumerate(rows):
             row_total = row["reported"] + row["estimated"]
-            share = (row_total / grand_total * 100.0) if grand_total > 0 else 0.0
+            share = _cost_share(row_total, grand_total)
             full = [
                 _marker(index, selection),
                 row["task"],
-                f"{row['reported']:.4f}",
-                f"{row['estimated']:.4f}",
+                _format_usd(row["reported"]),
+                _format_usd(row["estimated"]),
                 row["unknown"],
-                f"{share:.0f}%",
+                share,
             ]
             if indices is None:
                 table_rows.append([full[0], full[1], f"{row_total:.4f}"])
@@ -1564,7 +1975,7 @@ def _providers_body(
         f"  providers={len(projection.providers)}  ·  "
         f"profiles={len(projection.profiles)}"
     )
-    if width is None or len(summary) <= width:
+    if width is None or _display_width(summary) <= width:
         lines.append(summary)
     else:
         lines.extend(_wrap_line(summary, width))
@@ -1652,7 +2063,11 @@ def _status_body(
     failures: list[str] = []
     for task in projection.tasks:
         state = str(task.get("state") or "")
-        if state in {"failed", "blocked", "stalled"} or task.get("last_error"):
+        # Only failure states count as failures: a task may legitimately carry
+        # a last_error without being failed (e.g. the transient
+        # "stale_lease_recovered" stamp on a recovered ready task), and listing
+        # it here would misreport healthy work as broken.
+        if state in {"failed", "blocked", "stalled"}:
             reason_text = failure_summary(task) or state or "failed"
             failures.append(
                 kv(
@@ -1715,11 +2130,39 @@ def _status_body(
         kv("state_dir", projection.state_dir),
         kv("updated_at", projection.updated_at or "-"),
     ]
+    phase = projection.endless_phase
+    if phase:
+        # The endless phase summary is persisted at the end of a phase; show
+        # it so the last endless outcome is visible in the TUI status view
+        # instead of only in the headless summary/ledger.
+        lines.extend(
+            [
+                "",
+                "  ── endless phase",
+                kv("endless_end_reason", phase.get("end_reason", "-")),
+                kv("endless_rounds", phase.get("rounds", "-")),
+                kv("endless_failures", phase.get("failures", "-")),
+            ]
+        )
+        if phase.get("stopped"):
+            lines.append(kv("endless_stopped", True))
+        if phase.get("stalled"):
+            lines.append(
+                kv("endless_stalled_task", phase.get("stalled_task") or "-")
+            )
+        if phase.get("cost_stop"):
+            lines.append(kv("endless_cost_stop", True))
+    # Sanitize every status line before wrapping: values come from state and
+    # ledger fields and may carry terminal escapes, tabs or embedded newlines.
+    sanitized = [
+        _display_text(line, ascii_mode=projection.ascii_mode, flatten=True)
+        for line in lines
+    ]
     if width is None:
-        return lines
+        return sanitized
     wrapped: list[str] = []
-    for line in lines:
-        if len(line) <= width:
+    for line in sanitized:
+        if _display_width(line) <= width:
             wrapped.append(line)
         else:
             wrapped.extend(_wrap_line(line, width))
@@ -1770,8 +2213,24 @@ def render_view(
         for line in lines:
             wrapped.extend(_wrap_line(line, width))
         lines = wrapped
-    result = "\n".join(lines)
-    return _ascii_sanitize(result) if projection.ascii_mode else result
+    sanitized: list[str] = []
+    for line in lines:
+        cleaned = _display_text(
+            line,
+            ascii_mode=projection.ascii_mode,
+            flatten=False,
+        )
+        sanitized.extend(
+            _hanging_wrap(
+                cleaned,
+                width,
+                first_prefix="",
+                continuation_prefix="",
+            )
+            if width is not None
+            else [cleaned]
+        )
+    return "\n".join(sanitized)
 
 
 def _json_block(value: Any) -> list[str]:
@@ -1841,8 +2300,27 @@ def render_detail(
         for line in lines:
             wrapped.extend(_wrap_line(line, width))
         lines = wrapped
-    result = "\n".join(lines)
-    return _ascii_sanitize(result) if projection.ascii_mode else result
+    sanitized: list[str] = []
+    for line in lines:
+        cleaned = _display_text(
+            line,
+            ascii_mode=projection.ascii_mode,
+            flatten=False,
+        )
+        sanitized.extend(
+            _hanging_wrap(
+                cleaned,
+                width,
+                first_prefix="",
+                continuation_prefix="",
+            )
+            if width is not None
+            else [cleaned]
+        )
+    return "\n".join(sanitized)
+
+
+_UNSET = object()
 
 
 def render_screen(
@@ -1856,14 +2334,27 @@ def render_screen(
     ledger_scroll: int = 0,
     width: int | None = None,
     height: int | None = None,
+    body_width: int | None | object = _UNSET,
+    footer_width: int | None | object = _UNSET,
 ) -> str:
-    """Full-screen text projection (header, body, status line, footer hints)."""
+    """Full-screen text projection (header, body, status line, footer hints).
+
+    ``width`` is the header/status width; ``body_width`` and
+    ``footer_width`` allow the snapshot to match the live app's narrower
+    body/footer geometry (which differ by the widget's horizontal padding).
+    Unset values fall back to ``width`` for callers that only pass one
+    width.
+    """
+    if body_width is _UNSET:
+        body_width = width
+    if footer_width is _UNSET:
+        footer_width = width
     if help_open:
         body_lines = KEYMAP.help_lines(view)
-        if width is not None:
+        if body_width is not None:
             wrapped_help: list[str] = []
             for line in body_lines:
-                wrapped_help.extend(_wrap_line(line, width))
+                wrapped_help.extend(_wrap_line(line, body_width))
             body_lines = wrapped_help
     elif detail_open:
         body_lines = render_detail(
@@ -1871,7 +2362,7 @@ def render_screen(
             projection,
             selection=selection,
             ledger_scroll=ledger_scroll,
-            width=width,
+            width=body_width,
         ).splitlines()
     else:
         body_lines = render_view(
@@ -1879,55 +2370,97 @@ def render_screen(
             projection,
             selection=selection,
             ledger_scroll=ledger_scroll,
-            width=width,
+            width=body_width,
         ).splitlines()
     status_line = f"-- {status_message or 'ready'} --"
-    if width is not None and len(status_line) > width:
+    if width is not None and _display_width(status_line) > width:
         status_line = _truncate(
             status_line, width, ascii_mode=projection.ascii_mode
         )
     available = control_availability(view, projection)
-    footer = KEYMAP.footer_hints(view, available=available, width=width)
+    footer = KEYMAP.footer_hints(
+        view,
+        available=available,
+        width=(
+            footer_width if footer_width is not None else width
+        ),
+    )
     header = render_header(projection, width=width, height=height)
     header_lines = header.splitlines()
-    use_blanks = True
-    if height is not None:
-        # Reserve header, status and footer; blank separators are dropped on
-        # very short terminals so the body still gets at least one row.
-        fixed = len(header_lines) + 4
-        available_rows = height - fixed
-        if available_rows < 1:
-            use_blanks = False
-            fixed = len(header_lines) + 2
-            available_rows = height - fixed
-        if available_rows < 1 and len(header_lines) > 1:
-            # Clip context header lines rather than overflowing the screen.
-            max_header = max(1, height - 3)
-            header_lines = header_lines[:max_header]
-            available_rows = max(1, height - len(header_lines) - 2)
-        available_rows = max(1, available_rows)
-        if len(body_lines) > available_rows:
-            selected_index = next(
-                (
-                    index
-                    for index, line in enumerate(body_lines)
-                    if line.lstrip().startswith("> ")
-                ),
-                0,
-            )
-            start = max(
-                0,
-                min(
-                    selected_index - available_rows // 2,
-                    len(body_lines) - available_rows,
-                ),
-            )
-            body_lines = body_lines[start : start + available_rows]
-    if use_blanks:
-        lines = [*header_lines, "", *body_lines, "", status_line, footer]
+    status_lines = status_line.splitlines()
+    footer_lines = footer.splitlines()
+    if height is None:
+        lines = [*header_lines, "", *body_lines, "", *status_lines, *footer_lines]
     else:
-        lines = [*header_lines, *body_lines, status_line, footer]
-    if height is not None and len(lines) > height:
-        lines = lines[:height]
-    result = "\n".join(lines)
-    return _ascii_sanitize(result) if projection.ascii_mode else result
+        if height < 4:
+            # Ultra-short: status and footer are the operational chrome and
+            # come first; the title line is kept only if room remains.
+            ordered: list[str] = []
+            ordered.extend(status_lines)
+            ordered.extend(footer_lines)
+            if len(ordered) < height and header_lines:
+                ordered.append(header_lines[-1])
+            lines = ordered[:height]
+        else:
+            # Body rows and blank separators are the flexible parts; keep
+            # header/status/footer chrome (never drop it) on short terminals.
+            def _window(rows: list[str], budget: int) -> list[str]:
+                if budget <= 0:
+                    return []
+                if len(rows) <= budget:
+                    return rows
+                selected_index = next(
+                    (
+                        index
+                        for index, line in enumerate(rows)
+                        if line.lstrip().startswith("> ")
+                    ),
+                    0,
+                )
+                start = max(
+                    0,
+                    min(
+                        selected_index - budget // 2,
+                        len(rows) - budget,
+                    ),
+                )
+                return rows[start : start + budget]
+
+            chrome = len(header_lines) + len(status_lines) + len(footer_lines)
+            if chrome > height:
+                header_lines = header_lines[
+                    : max(1, height - len(status_lines) - len(footer_lines))
+                ]
+                chrome = len(header_lines) + len(status_lines) + len(footer_lines)
+            with_blanks_budget = max(0, height - chrome - 2)
+            if with_blanks_budget > 0:
+                body_lines = _window(body_lines, with_blanks_budget)
+                lines = [
+                    *header_lines,
+                    "",
+                    *body_lines,
+                    "",
+                    *status_lines,
+                    *footer_lines,
+                ]
+            else:
+                body_lines = _window(body_lines, max(0, height - chrome))
+                lines = [*header_lines, *body_lines, *status_lines, *footer_lines]
+    sanitized: list[str] = []
+    for line in lines:
+        cleaned = _display_text(
+            line,
+            ascii_mode=projection.ascii_mode,
+            flatten=False,
+        )
+        sanitized.extend(
+            _hanging_wrap(
+                cleaned,
+                width,
+                first_prefix="",
+                continuation_prefix="",
+            )
+            if width is not None
+            else [cleaned]
+        )
+    return "\n".join(sanitized)

@@ -167,16 +167,52 @@ Key fields:
   `src/autopilot/harness/` and registering it in `harness/factory.py`; there is
   no runtime plugin loader and no `prime-agent` adapter.
 - `stop_after` — boundary task id; after that task reaches a terminal state the
-  batch ends cleanly before any endless phase.
+  batch ends cleanly before any endless phase. It may be set at the top
+  level, on a task, or in `defaults` (the lowest-precedence fallback); an id
+  that matches no task is a configuration error.
 - `stall_seconds` — activity-window length (not a total runtime limit; `0`
   disables detection), with `stall_policy` (`stop_process_group`, `wait`,
-  `checkpoint_request`, `end_run`) and `stall_windows`.
+  `checkpoint_request`, `end_run`) and `stall_windows`. Tasks and `defaults`
+  both accept them; `defaults.stall_action` is an alias for
+  `defaults.stall_policy` (an explicit `stall_policy` wins).
+- `verify_timeout_seconds` — per-command verification budget (default 3600).
+  It is independent of `stall_seconds`: a small stall window must not kill a
+  legitimate slow verification, and `stall_seconds: 0` disables only stall
+  detection, never the verification bound. When set it must be positive.
 - `lease_seconds` — lease expiry for crash/stale-lease recovery.
-- `endless` — optional block with `enabled`, `model`, `repos`,
+- `endless` — optional block with `enabled`, `model`, `models` (an optional
+  rotation of alternate model ids, one per round), `fallback_model`, `repos`,
   `max_consecutive_failures`, `sleep_seconds`, `themes`,
   `snapshot_before_start`, `check_progress`, `max_rounds`, and optional
   `harness`, `verify_commands`, `commit_required`, `verify`, `retries`.
-
+  Repo entries and the endless block also accept `stall_seconds`,
+  `stall_policy`/`stall_action`, `stall_windows`, and `verify_timeout_seconds`;
+  repo entries may additionally override `model`, `branch`, `harness`,
+  `verify_commands`, `verify`, `commit_required`, `retries`, and
+  `fallback_model` per round.
+  These settings and the endless-level overrides resolve repo entry > endless
+  level > defaults for every endless round, and malformed values are
+  configuration errors (exit `2` before any paid attempt). Programmatic
+  `EndlessConfig` values are revalidated when each round resolves, including
+  repo-level `stall_policy`/`stall_action`: `None`/blank means unset and falls
+  through, while non-strings and unknown names are configuration errors (the
+  same rule as YAML). Programmatic `EndlessConfig.extra` itself must remain
+  a mapping of override names to values; a non-mapping (number, bool, string,
+  list, or object) is a configuration error, so a programmatic config cannot
+  silently drop endless-level `models`/stall overrides or surface an opaque
+  indexing error. A per-round model
+  is the theme model (when the theme defines one), else the repo `model`,
+  else the endless `models` entry for that round, else the endless `model`.
+  `models` accepts a string (single model) or a list of non-empty strings;
+  an empty or null value is unset. An explicit `null` is the unset sentinel
+  and falls through to the endless level, then defaults; for text/command
+  overrides an empty string or list is treated the same way
+  (`false`/`0` remain boolean values). The endless-level `model`/`harness`
+  must themselves be strings (a YAML mapping or list there is a configuration
+  error), as must every `models` entry and every repo entry's `repo` path (a
+  non-empty string). An endless-level `fallback_model` resolves like the
+  other overrides (repo > endless > defaults) and is validated like a model
+  id (a non-empty string; explicit null falls through).
 Git safety: commits are created on the task branch and stage only paths
 changed/created by the task; pre-existing dirty/untracked files are left
 alone, and the state directory is excluded even when it lives inside the
@@ -322,4 +358,4 @@ PYTHONPATH=src .venv/bin/python -m unittest discover -s src/tests
 config, unit suite, CLI smoke, state assertions, watchdog, health endpoint,
 console entry point, TUI snapshot, and install dry-run all pass. Users and CI
 run the same gate. A system Python without Textual skips the optional Textual
-tests (21 skips); use `.venv/bin/python` for the full zero-skip suite.
+tests (23 skips); use `.venv/bin/python` for the full zero-skip suite.

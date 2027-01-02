@@ -28,7 +28,12 @@ from autopilot.core.errors import (
     StopRequested,
 )
 from autopilot.core.ledger import Ledger, cost_summary, redact_text
-from autopilot.core.models import CostRecord, Task, TaskState
+from autopilot.core.models import (
+    DEFAULT_VERIFY_TIMEOUT_SECONDS,
+    CostRecord,
+    Task,
+    TaskState,
+)
 from autopilot.core.policy import Policy
 from autopilot.core.process import (
     PID_FILENAME,
@@ -139,6 +144,32 @@ def _default_harness_factory(task: Task) -> HarnessAdapter:
     if task.harness is None and os.environ.get("AUTOPILOT_OPENCODE_BIN"):
         return task_harness_factory(default="opencode")(task)
     return _DEFAULT_HARNESS_FACTORY(task)
+
+
+def _verify_budget_seconds(task: Task, defaults: Any | None) -> float:
+    """Per-command verification budget, independent of the stall window.
+
+    A task's ``verify_timeout_seconds`` wins; otherwise the registry default is
+    used. Missing, non-finite, or non-positive values fall back to the module
+    constant so verification can never block without a bound. ``stall_seconds
+    = 0`` still disables stall detection but does not disable this budget.
+    """
+    candidate = task.verify_timeout_seconds
+    if candidate is None:
+        candidate = getattr(
+            defaults,
+            "verify_timeout_seconds",
+            DEFAULT_VERIFY_TIMEOUT_SECONDS,
+        )
+    if candidate is None:
+        candidate = DEFAULT_VERIFY_TIMEOUT_SECONDS
+    try:
+        budget = float(candidate)
+    except (TypeError, ValueError):
+        return DEFAULT_VERIFY_TIMEOUT_SECONDS
+    if not math.isfinite(budget) or budget <= 0:
+        return DEFAULT_VERIFY_TIMEOUT_SECONDS
+    return budget
 
 
 class Supervisor:
@@ -1027,10 +1058,11 @@ class Supervisor:
                 self.policy.require_verification and task.verify is not False
             )
             if needs_verify:
-                verify_timeout = (
-                    task.stall_seconds
-                    if task.stall_seconds is not None and task.stall_seconds > 0
-                    else None
+                # Verification has its own budget; the stall window is an
+                # activity window for the harness and must not time it out.
+                verify_timeout = _verify_budget_seconds(
+                    task,
+                    getattr(self.registry, "defaults", None),
                 )
                 verify_result = run_verify_commands(
                     task.verify_commands,
@@ -1319,7 +1351,15 @@ class Supervisor:
             )
             task = spec.to_task()
             workspace = Path(task.repo).expanduser() if task.repo else Path.cwd()
-            before_fingerprint = workspace_fingerprint(workspace)
+            # Autopilot's own ledger/state/memory must not count as task
+            # progress when the state directory lives inside the workspace
+            # (e.g. the documented AUTOPILOT_HOME="$PWD/.autopilot-state").
+            state_exclude = [
+                Path(self.store.state_dir).expanduser().resolve()
+            ]
+            before_fingerprint = workspace_fingerprint(
+                workspace, exclude_paths=state_exclude
+            )
             before_head = current_head(workspace)
             try:
                 self.queue.add_task(task)
@@ -1349,12 +1389,6 @@ class Supervisor:
                     round=round_number,
                 )
                 self._stop_reason = f"cost_cap:{task.id}"
-                self._save(
-                    status="cost_stopped",
-                    current_task=None,
-                    running=False,
-                    stop_reason=self._stop_reason,
-                )
                 self._endless_summary = {
                     "ran": True,
                     "end_reason": "cost_cap",
@@ -1362,6 +1396,12 @@ class Supervisor:
                     "failures": total_failures,
                     "cost_stop": True,
                 }
+                self._save(
+                    status="cost_stopped",
+                    current_task=None,
+                    running=False,
+                    stop_reason=f"cost_cap:{task.id}",
+                )
                 return dict(self._endless_summary)
             except StopRequested as exc:
                 self._ledger(
@@ -1412,7 +1452,9 @@ class Supervisor:
             )
             result = self._execute_claimed_guarded(claimed, chain)
             workspace = Path(task.repo).expanduser() if task.repo else Path.cwd()
-            after_fingerprint = workspace_fingerprint(workspace)
+            after_fingerprint = workspace_fingerprint(
+                workspace, exclude_paths=state_exclude
+            )
             after_head = current_head(workspace)
             changed = (
                 before_fingerprint != after_fingerprint
@@ -1527,6 +1569,11 @@ class Supervisor:
                     "failures": total_failures,
                     "cost_stop": True,
                 }
+                self._save(
+                    status="cost_stopped",
+                    current_task=None,
+                    running=False,
+                )
                 return dict(self._endless_summary)
             if result == "stopped":
                 self._ledger(

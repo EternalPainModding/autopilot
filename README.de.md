@@ -101,7 +101,10 @@ State oder Logs geschrieben.
   Fehlerlimit.
 - **Verifizierte Commits** — Verify ist fail-closed: `verify: true` mit leeren
   `verify_commands` scheitert statt zu committen. Committet wird nur auf dem
-  Task-Branch und nur mit task-eigenen Pfaden.
+  Task-Branch und nur mit task-eigenen Pfaden; unveränderte, bereits vorhandene
+  Dateien (auch dirty oder untracked) bleiben dabei ausgenommen, auch wenn sie
+  während der Task zur Staging-Area hinzugefügt werden (z. B. durch ein
+  `git add -A` im Harness).
 - **Git- und Push-Sicherheit** — geschützte Basis-Branches (`main`/`master`)
   werden abgelehnt, außer `AUTOPILOT_ALLOW_PROTECTED_BRANCH=1` ist explizit gesetzt; der Task-Branch wird vor der Arbeit
   ausgecheckt/erstellt; Pushes brauchen explizites Opt-in, nie Force-Push, und

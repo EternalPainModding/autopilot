@@ -227,9 +227,16 @@ class Ledger:
                 offset = max(0, size - max_bytes)
                 handle.seek(offset)
                 raw = handle.read()
+                at_line_start = True
+                if offset > 0:
+                    # A boundary-aligned offset keeps every intact line in
+                    # the window; only a mid-file offset means the first
+                    # line is partial and must be dropped.
+                    handle.seek(offset - 1)
+                    at_line_start = handle.read(1) == b"\n"
         except OSError:
             return []
-        if offset > 0:
+        if offset > 0 and not at_line_start:
             # Drop the first partial line when we started mid-file.
             newline = raw.find(b"\n")
             raw = raw[newline + 1 :] if newline >= 0 else b""

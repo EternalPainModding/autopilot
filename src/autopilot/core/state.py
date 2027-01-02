@@ -24,6 +24,16 @@ from typing import Any, Callable, Iterator, Mapping
 from .ledger import Ledger, cost_summary
 
 _ACTIVE_STATES = frozenset({"claimed", "running", "verifying"})
+_TERMINAL_STATUSES = frozenset(
+    {
+        "completed",
+        "partial_failure",
+        "stopped_after_boundary",
+        "stopped",
+        "stalled",
+        "cost_stopped",
+    }
+)
 _VALID_STATES = frozenset(
     {
         "pending",
@@ -66,6 +76,125 @@ def _coerce_float(value: Any) -> float | None:
     if not math.isfinite(number):
         return None
     return number
+
+
+def resolved_status(
+    state: Mapping[str, Any] | None, *, stop_requested: bool = False
+) -> str:
+    """Return the run status shown by read-only projections.
+
+    The supervisor writes ``status="running"`` with ``current_task=None`` and
+    ``running=False`` between endless rounds and between batch tasks; the loop
+    is still live, so that must not be reported as idle. Active task rows,
+    the live ``running`` flag, and the explicit terminal statuses are handled
+    here so the TUI, the headless summary, and health never disagree.
+    """
+    if not isinstance(state, Mapping):
+        return "idle"
+    if stop_requested:
+        return "stopped"
+    raw = str(state.get("status") or "")
+    if raw in {"stalled", "cost_stopped"}:
+        return raw
+    if any(
+        isinstance(entry, Mapping)
+        and str(entry.get("state") or "") in _ACTIVE_STATES
+        for entry in task_entries(state)
+    ):
+        return "running"
+    if bool(state.get("running")) or raw == "running":
+        return "running"
+    if raw in _TERMINAL_STATUSES:
+        return raw
+    return "idle"
+
+
+def current_task_id(
+    state: Mapping[str, Any] | None,
+    *,
+    stop_requested: bool = False,
+) -> str | None:
+    """Return the task a projection should show as current.
+
+    Uses the explicit ``current_task`` when present (it is authoritative), and
+    otherwise falls back to the first active task while a run is live. After a
+    STOP the sentinel is authoritative even if task rows still say "running"
+    until the loop observes it, so callers get an explicit null instead of a
+    stale id.
+    """
+    if not isinstance(state, Mapping):
+        return None
+    if stop_requested:
+        return None
+    explicit = str(state.get("current_task") or "")
+    if explicit:
+        return explicit
+    if stop_requested:
+        return None
+    for entry in task_entries(state):
+        if not isinstance(entry, Mapping):
+            continue
+        if str(entry.get("state") or "") not in _ACTIVE_STATES:
+            continue
+        task_id = str(entry.get("id") or "")
+        if task_id:
+            return task_id
+    return None
+
+
+def task_entries(state: Mapping[str, Any] | None) -> list[Any]:
+    """Return task entries from a state document as a list, without writing.
+
+    ``tasks.json`` conventionally stores ``tasks`` as a list, but
+    ``sanitize_state`` also accepts a mapping keyed by task id (older or
+    hand-edited shape) and flattens it on the next write. Read-only
+    projections flatten that shape too so the queue and summaries never hide
+    valid tasks behind the mapping representation. This is shape-only: states,
+    attempts, and leases are left untouched for callers to interpret, and no
+    files are modified.
+    """
+    if not isinstance(state, Mapping):
+        return []
+    raw = state.get("tasks")
+    if isinstance(raw, Mapping):
+        entries: list[Any] = []
+        for key, value in raw.items():
+            if not isinstance(value, Mapping):
+                continue
+            entry = dict(value)
+            entry.setdefault("id", str(key))
+            entries.append(entry)
+        return entries
+    if isinstance(raw, list):
+        return list(raw)
+    return []
+
+
+def state_read_error(state_dir: Path) -> str:
+    """Return an actionable error when ``state.json`` is unreadable/invalid.
+
+    Read-only projection helper: never quarantines or rewrites the state
+    file. A missing file or a valid JSON object returns ``""``; anything
+    else (parse errors, non-object JSON, OS errors) returns a message that
+    names the repair command. Callers use this to degrade health instead of
+    reporting a healthy idle run for corrupt state.
+    """
+    path = Path(state_dir) / "state.json"
+    if not path.exists():
+        return ""
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return (
+            "state.json is corrupt or unreadable — repair the file or "
+            "rebuild from the ledger with 'autopilot run --rebuild-state'"
+        )
+    if not isinstance(parsed, dict):
+        return (
+            "state.json is not a JSON object — repair the file or "
+            "rebuild from the ledger with 'autopilot run --rebuild-state'"
+        )
+    return ""
 
 
 def sanitize_state(
@@ -240,26 +369,43 @@ def rebuild_state_from_ledger(
         return tasks[task_id]
 
     stop_reason: str | None = state.get("stop_reason")
+
+    def apply_transition(
+        entry: dict[str, Any], new_state: str, reason: Any
+    ) -> None:
+        old_state = str(entry.get("state") or "pending")
+        if new_state in _VALID_STATES:
+            entry["state"] = new_state
+        if new_state in {"failed", "blocked", "stopped"} and reason:
+            entry["last_error"] = str(reason)
+        elif new_state == "ready" and (
+            # A retry/requeue out of a failure state is not an error of the
+            # task; the live retry path clears last_error too. Keeping it
+            # here would report a ready task as stalled after a rebuild.
+            old_state in {"failed", "blocked", "stopped"}
+            or reason in {"retry", None}
+        ):
+            entry["last_error"] = None
+        if new_state not in _ACTIVE_STATES:
+            entry["lease_owner"] = None
+            entry["leased_at"] = None
+            entry["lease_expires_at"] = None
+
     for event in events:
         if not isinstance(event, Mapping):
             continue
         kind = event.get("kind")
         task_id = event.get("task_id")
-        if kind == "task_transition" and task_id:
+        if kind in {"task_transition", "retry_blocked"} and task_id:
             entry = ensure(str(task_id))
-            new_state = str(event.get("new") or "pending")
-            if new_state in _VALID_STATES:
-                entry["state"] = new_state
-            reason = event.get("reason")
-            if new_state in {"failed", "blocked", "stopped"} and reason:
-                entry["last_error"] = str(reason)
-            elif new_state in {"done", "ready"} and reason in {"retry", None}:
-                if new_state == "ready":
-                    entry["last_error"] = None
-            if new_state not in _ACTIVE_STATES:
-                entry["lease_owner"] = None
-                entry["leased_at"] = None
-                entry["lease_expires_at"] = None
+            if kind == "retry_blocked":
+                # ``apply_retry_blocked`` records both a task_transition and a
+                # retry_blocked event; accept the latter as a requeue so a
+                # rebuild mirrors the live retry path even without the pair.
+                new_state = str(event.get("new_state") or "ready")
+            else:
+                new_state = str(event.get("new") or "pending")
+            apply_transition(entry, new_state, event.get("reason"))
         elif kind == "start" and task_id:
             entry = ensure(str(task_id))
             try:
@@ -353,8 +499,8 @@ def stall_status(
     state_task: str | None = None
     if stop_reason.startswith("stall:"):
         state_task = stop_reason.split(":", 1)[1].strip() or None
-    tasks = state.get("tasks")
-    if isinstance(tasks, list):
+    tasks = task_entries(state)
+    if tasks:
         for entry in tasks:
             if not isinstance(entry, Mapping):
                 continue
@@ -453,12 +599,12 @@ def health_snapshot(
     event_list = list(events or [])
     found: list[str] = list(issues)
     active_task: str | None = None
-    if state.get("current_task"):
-        active_task = str(state["current_task"])
-    else:
-        tasks = state.get("tasks")
-        if isinstance(tasks, list):
-            for entry in tasks:
+    if not stop_requested:
+        if state.get("current_task"):
+            active_task = str(state["current_task"])
+        else:
+            tasks: list[Any] = []
+            for entry in task_entries(state):
                 if isinstance(entry, Mapping) and str(entry.get("state", "")) in _ACTIVE_STATES:
                     active_task = str(entry.get("id") or "")
                     break
@@ -475,10 +621,27 @@ def health_snapshot(
         status = "degraded"
         ready = False
         detail = "supervision degraded; inspect ledger/state"
-    elif active_task is not None or state.get("running"):
+    elif active_task is not None or bool(
+        state.get("running")
+    ) or str(state.get("status") or "") == "running":
         status = "running"
         ready = True
-        detail = f"task active: {active_task}" if active_task else "run active"
+        detail = (
+            f"task active: {active_task}"
+            if active_task
+            else "run active between tasks or endless rounds"
+        )
+    elif str(state.get("status") or "") in {"stalled", "cost_stopped"}:
+        # A run explicitly ended by a stall or cost brake is not a healthy
+        # idle. An active task wins above, and STOP wins earlier, so this
+        # only covers terminal run-end states with no live work.
+        found.append("terminal_run_status")
+        status = "degraded"
+        ready = False
+        detail = (
+            f"run ended with status {state.get('status')}; "
+            "inspect the task queue"
+        )
     else:
         status = "idle"
         ready = True

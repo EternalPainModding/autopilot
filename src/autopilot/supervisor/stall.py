@@ -16,7 +16,7 @@ import time
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 from autopilot.core.errors import ConfigError
 
@@ -128,18 +128,68 @@ def process_group_cpu_seconds(
     return total
 
 
-def workspace_fingerprint(workspace: Path) -> str:
-    """Cheap deterministic workspace change fingerprint (paths/sizes/mtimes)."""
+def _is_within(path: Path, parent: Path) -> bool:
+    try:
+        path.resolve().relative_to(parent.resolve())
+        return True
+    except (OSError, RuntimeError, ValueError):
+        # OSError = unreadable/path issues, RuntimeError = symlink loop,
+        # ValueError = not a subpath (pathlib <relative_to> semantics).
+        return False
+
+
+def workspace_fingerprint(
+    workspace: Path,
+    *,
+    exclude_paths: Sequence[Path | str] = (),
+) -> str:
+    """Cheap deterministic workspace change fingerprint (paths/sizes/mtimes).
+
+    ``exclude_paths`` prunes whole subtrees so autopilot's own bookkeeping
+    (state, ledger, endless memory/snapshot) is not mistaken for task work
+    by callers that compare fingerprints across a task or round.
+    """
     root = Path(workspace)
     if not root.is_dir():
         return ""
     skip = {".git", "__pycache__", ".venv", "node_modules"}
+    resolved_root = root.resolve()
+    excludes: list[Path] = []
+    for raw in exclude_paths:
+        if raw is None:
+            continue
+        candidate = Path(raw).expanduser()
+        if not candidate.is_absolute():
+            candidate = root / candidate
+        try:
+            resolved = candidate.resolve()
+        except (OSError, RuntimeError):
+            # Symlink loops cannot be resolved for exclusion purposes.
+            resolved = candidate
+        if resolved != resolved_root:
+            excludes.append(resolved)
     digest = hashlib.sha1()
     count = 0
     for current, dirs, files in os.walk(root):
-        dirs[:] = sorted(d for d in dirs if d not in skip)
+        current_path = Path(current)
+        kept: list[str] = []
+        for name in dirs:
+            if name in skip:
+                continue
+            path = current_path / name
+            if any(_is_within(path, excluded) for excluded in excludes):
+                continue
+            kept.append(name)
+        dirs[:] = sorted(kept)
         for name in sorted(files):
-            path = Path(current) / name
+            path = current_path / name
+            if excludes and any(
+                _is_within(path, excluded) for excluded in excludes
+            ):
+                # Directory pruning above handles subtrees; also honor
+                # exclusions that are single files (e.g. a lockfile or a
+                # state file kept next to the workspace content).
+                continue
             try:
                 stat = path.stat()
             except OSError:

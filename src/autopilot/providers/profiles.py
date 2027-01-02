@@ -168,6 +168,29 @@ def _parse_profile(name: str, raw: Mapping[str, Any]) -> ModelProfile:
     )
 
 
+def _mask_profile_value(raw: Any, resolved: Any) -> Any:
+    """Overlay raw ``{env:...}`` templates onto an already-resolved value.
+
+    Public projections must not persist resolved secrets: placeholder strings
+    stay as their templates at every nesting depth, while non-placeholder
+    values keep the resolved form.
+    """
+    if isinstance(raw, str):
+        return raw if "{env:" in raw else resolved
+    if isinstance(raw, Mapping) and isinstance(resolved, Mapping):
+        merged = dict(resolved)
+        for key, raw_value in raw.items():
+            merged[str(key)] = _mask_profile_value(raw_value, resolved.get(key))
+        return merged
+    if isinstance(raw, (list, tuple)) and isinstance(resolved, (list, tuple)):
+        merged = list(resolved)
+        for index, raw_value in enumerate(raw):
+            if index < len(merged):
+                merged[index] = _mask_profile_value(raw_value, merged[index])
+        return merged
+    return resolved
+
+
 def parse_profiles(
     data: Mapping[str, Any],
     *,
@@ -186,6 +209,19 @@ def parse_profiles(
             for item in raw_source:
                 if isinstance(item, Mapping) and item.get("name"):
                     raw_entries[str(item["name"])] = item
+    # Raw keys are matched by their resolved name: a profile name that itself
+    # contains ``{env:...}`` would otherwise miss and skip placeholder masking,
+    # leaking resolved secret values into the public/state projection.
+    resolved_raw_entries: dict[str, Any] = {}
+    resolved_templates: dict[str, str] = {}
+    for raw_key, raw_spec in raw_entries.items():
+        resolved_key = resolve_env_placeholders(
+            str(raw_key), env, context="model profiles"
+        )
+        if isinstance(resolved_key, str):
+            resolved_raw_entries[resolved_key] = raw_spec
+            if isinstance(raw_key, str):
+                resolved_templates[resolved_key] = raw_key
     profiles: dict[str, ModelProfile] = {}
     if isinstance(raw_profiles, Mapping):
         entries = [(str(name), spec) for name, spec in raw_profiles.items()]
@@ -201,35 +237,40 @@ def parse_profiles(
         if name in profiles:
             raise ConfigError(f"duplicate profile: {name}")
         profile = _parse_profile(name, spec)
-        raw_spec = raw_entries.get(name)
+        raw_spec = resolved_raw_entries.get(name)
         if isinstance(raw_spec, Mapping):
             public: dict[str, Any] = {}
+            name_template = resolved_templates.get(name)
+            if name_template is not None and "{env:" in name_template:
+                # Keep the template, not the resolved placeholder value, in
+                # public/state projections.
+                public["name"] = name_template
             for key in ("model", "source", "provider", "notes"):
-                raw_value = raw_spec.get(key)
-                if isinstance(raw_value, str) and "{env:" in raw_value:
-                    public[key] = raw_value
+                public[key] = _mask_profile_value(
+                    raw_spec.get(key), getattr(profile, key)
+                )
             raw_params = raw_spec.get("params")
-            if isinstance(raw_params, Mapping):
-                merged = dict(profile.params)
-                changed = False
-                for key, raw_value in raw_params.items():
-                    if isinstance(raw_value, str) and "{env:" in raw_value:
-                        merged[str(key)] = raw_value
-                        changed = True
-                if changed:
-                    public["params"] = merged
+            public["params"] = (
+                _mask_profile_value(raw_params, profile.params)
+                if isinstance(raw_params, Mapping)
+                else dict(profile.params)
+            )
             raw_template = raw_spec.get("chat_template_kwargs")
             if isinstance(raw_template, Mapping):
-                merged_template = dict(profile.chat_template_kwargs or {})
-                changed = False
-                for key, raw_value in raw_template.items():
-                    if isinstance(raw_value, str) and "{env:" in raw_value:
-                        merged_template[str(key)] = raw_value
-                        changed = True
-                if changed:
-                    public["chat_template_kwargs"] = merged_template
-            if public:
-                profile = replace(profile, public_fields=public)
+                public["chat_template_kwargs"] = _mask_profile_value(
+                    raw_template, profile.chat_template_kwargs or {}
+                )
+            elif profile.chat_template_kwargs:
+                public["chat_template_kwargs"] = dict(
+                    profile.chat_template_kwargs
+                )
+            else:
+                public["chat_template_kwargs"] = None
+            if "fallback" in raw_spec:
+                public["fallback"] = list(
+                    _mask_profile_value(raw_spec.get("fallback"), profile.fallback)
+                )
+            profile = replace(profile, public_fields=public)
         profiles[name] = profile
     return profiles
 

@@ -42,13 +42,17 @@ from .views import (
     _cost_columns,
     _cost_detail,
     _cost_rows,
+    _display_text,
+    _event_summary,
+    _last_error_lines,
     _ledger_columns,
     _providers_columns,
     _queue_columns,
-    _event_summary,
     _ledger_window,
     _projection_now,
-    _safe_float,
+    _cost_number,
+    _cost_share,
+    _format_usd,
     _short_ts,
     _status_body,
     _task_cost_text,
@@ -123,21 +127,23 @@ def _translate_ascii(content: Content) -> Content:
     if all(ord(char) < 128 for char in plain):
         return content
     out: list[str] = []
-    offsets: list[int] = []
+    # Map every original offset, including span end positions, to the offset
+    # in the translated text. Glyph replacements can expand (e.g. "..." for
+    # "…"), so original positions must not be reused directly.
+    translated_offsets = [0]
     length = 0
     for char in plain:
-        offsets.append(length)
         replacement = _ASCII_GLYPHS.get(char, char)
         out.append(replacement)
         length += len(replacement)
-    offsets.append(length)
+        translated_offsets.append(length)
     translated = "".join(out)
     if translated == plain:
         return content
     rebuilt = Content(translated)
     for span in content.spans:
-        start = offsets[span.start]
-        end = offsets[span.end]
+        start = translated_offsets[span.start]
+        end = translated_offsets[span.end]
         if span.style and end > start:
             rebuilt = rebuilt.stylize(span.style, start, end)
     return rebuilt
@@ -201,6 +207,32 @@ def _pad_cell(cell: Content, width: int, align: str) -> Content:
     return Content.assemble(cell, Content(" " * missing))
 
 
+def _clean_cell_content(
+    value: Any, *, ascii_mode: bool
+) -> Content:
+    """Sanitize a table cell before measuring or wrapping.
+
+    Textual's ``Content`` keeps embedded newlines, tabs and terminal escape
+    sequences in its plain text, so a raw cell can split a table row (and an
+    OSC sequence can talk to the terminal).  Normalize the plain text here;
+    each table cell normally carries one style, so the first span style is
+    retained.
+    """
+    if isinstance(value, Content):
+        plain = _display_text(
+            value.plain, ascii_mode=ascii_mode, flatten=True
+        )
+        style = ""
+        for span in value.spans:
+            style = span.style
+            break
+        content = Content(plain)
+        return content.stylize(style) if style else content
+    return _text(
+        _display_text(str(value), ascii_mode=ascii_mode, flatten=True)
+    )
+
+
 def _table(
     headers: list[str],
     rows: list[list[Content]],
@@ -212,7 +244,18 @@ def _table(
 ) -> Content:
     aligns = aligns or ["left"] * len(headers)
     cols = len(headers)
-    widths = [Content(header).cell_length for header in headers]
+    headers = [
+        _clean_cell_content(_text(header, f"bold {INFO}"), ascii_mode=ascii_mode)
+        for header in headers
+    ]
+    rows = [
+        [
+            _clean_cell_content(cell, ascii_mode=ascii_mode)
+            for cell in row[:cols]
+        ]
+        for row in rows
+    ]
+    widths = [header.cell_length for header in headers]
     for row in rows:
         for index, cell in enumerate(row[:cols]):
             widths[index] = max(widths[index], cell.cell_length)
@@ -240,7 +283,7 @@ def _table(
 
     rule = "-" if ascii_mode else "─"
     lines: list[Content] = [
-        line([_text(header, f"bold {INFO}") for header in headers]),
+        line(list(headers)),
         line(
             [
                 _text(rule * widths[index], BORDER)
@@ -410,6 +453,10 @@ def header_renderable(
         if current:
             lines.append(Content.assemble(*current))
     content = Content("\n").join(lines)
+    if projection.ascii_mode:
+        # Translate glyphs before wrapping so expansions are accounted for by
+        # the width measurement instead of overflowing after wrapping.
+        content = _translate_ascii(content)
     if width is not None and width > 0:
         content = Content("\n").join(content.wrap(width))
     return _finalize_content(content, projection)
@@ -429,6 +476,8 @@ def footer_renderable(
     content = Content.from_markup(
         KEYMAP.footer_hints_markup(current, available=available, width=width)
     )
+    if projection is not None and projection.ascii_mode:
+        content = _translate_ascii(content)
     if width is not None and width > 0:
         content = Content("\n").join(content.wrap(width))
     return _finalize_content(content, projection)
@@ -467,6 +516,8 @@ def status_renderable(
         style = f"bold {SUCCESS}"
     else:
         style = f"bold {TEXT_SOFT}"
+    if projection is not None and projection.ascii_mode:
+        text = _translate_ascii(Content(text)).plain
     content = Content(f"-- {text} --").stylize(style)
     if width is not None and width > 0 and content.cell_length > width:
         content = content.truncate(width, ellipsis=True)
@@ -511,7 +562,11 @@ def _queue_renderable(
         )
     if meta_parts:
         parts.append(Content(""))
-        parts.append(Content.assemble(*meta_parts))
+        meta = Content.assemble(*meta_parts)
+        if width is not None and width > 0 and meta.cell_length > width:
+            parts.extend(meta.wrap(width))
+        else:
+            parts.append(meta)
     if not projection.tasks:
         parts.append(Content(""))
         if projection.state_error:
@@ -556,10 +611,14 @@ def _queue_renderable(
     task = projection.tasks[selection]
     error = task.get("last_error")
     if error:
-        summary = failure_summary(task)
-        suffix = f"  [{summary}]" if summary else ""
         parts.append(Content(""))
-        parts.append(_text(f"last_error: {error}{suffix}", ERROR))
+        for line in _last_error_lines(
+            error,
+            task,
+            width=width,
+            ascii_mode=projection.ascii_mode,
+        ):
+            parts.append(_text(line, ERROR))
     return Content("\n").join(parts)
 
 
@@ -627,23 +686,24 @@ def _cost_renderable(
     cost = projection.cost or cost_summary([])
     rows = _cost_rows(projection.events)
     selection = _clamp_selection(len(rows), selection)
-    reported = _safe_float(cost.get("reported_usd", 0.0)) or 0.0
-    estimated = _safe_float(cost.get("estimated_usd", 0.0)) or 0.0
+    reported = _cost_number(cost.get("reported_usd", 0.0))
+    estimated = _cost_number(cost.get("estimated_usd", 0.0))
     total = reported + estimated
     parts: list[Content] = [
         _title(View.COST),
         Content(""),
         _kv_grid(
             [
-                ("reported_usd", f"{reported:.4f}"),
-                ("estimated_usd", f"{estimated:.4f}"),
-                ("total_usd", f"{total:.4f}"),
+                ("reported_usd", _format_usd(reported)),
+                ("estimated_usd", _format_usd(estimated)),
+                ("total_usd", _format_usd(total)),
                 ("unknown", cost.get("unknown_count", 0)),
                 ("blocked", cost.get("blocked_count", 0)),
             ],
             value_style=lambda label, value: (
                 ACCENT if label == "total_usd" else TEXT
             ),
+            max_width=width,
         ),
         Content(""),
         _text("per-task cost", f"bold {INFO}"),
@@ -655,20 +715,20 @@ def _cost_renderable(
         for index, row in enumerate(rows):
             selected = index == selection
             row_total = row["reported"] + row["estimated"]
-            share = (row_total / grand_total * 100.0) if grand_total > 0 else 0.0
+            share = _cost_share(row_total, grand_total)
             cells = [
                 _selection_marker(selected),
                 _text(row["task"], TEXT),
-                _text(f"{row['reported']:.4f}", TEXT_SOFT),
-                _text(f"{row['estimated']:.4f}", TEXT_SOFT),
+                _text(_format_usd(row["reported"]), TEXT_SOFT),
+                _text(_format_usd(row["estimated"]), TEXT_SOFT),
                 _text(row["unknown"], TEXT_DIM),
-                _text(f"{share:.0f}%", TEXT_DIM),
+                _text(share, TEXT_DIM),
             ]
             if indices is None:
                 cells = [
                     cells[0],
                     cells[1],
-                    _text(f"{row_total:.4f}", TEXT_SOFT),
+                    _text(_format_usd(row_total), TEXT_SOFT),
                 ]
             else:
                 cells = [cells[i] for i in indices]
@@ -954,6 +1014,8 @@ def body_renderable(
         content = _providers_renderable(projection, selection, width=width)
     else:
         content = _status_renderable(projection, width=width)
+    if projection.ascii_mode:
+        content = _translate_ascii(content)
     if width is not None and width > 0:
         content = Content("\n").join(content.wrap(width))
     return _finalize_content(content, projection)

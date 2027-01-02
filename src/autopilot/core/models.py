@@ -65,6 +65,12 @@ FAILED_DEP_STATES = frozenset(
 )
 
 
+# Verification has its own budget and must not inherit the stall activity
+# window: a small stall window would kill legitimate slow verifications, and
+# 0 would leave verification unbounded. This is the per-command default.
+DEFAULT_VERIFY_TIMEOUT_SECONDS: float = 3600.0
+
+
 @dataclass
 class Task:
     """A single task entry from ``tasks.yaml`` v2 (plan section 4)."""
@@ -87,6 +93,7 @@ class Task:
     stall_policy: str | None = None
     stall_windows: int | None = None
     lease_seconds: float | None = None
+    verify_timeout_seconds: float | None = None
     state: TaskState = TaskState.PENDING
     attempts: int = 0
     lease_owner: str | None = None
@@ -131,6 +138,7 @@ class Task:
             "stall_seconds": self.stall_seconds,
             "stall_policy": self.stall_policy,
             "stall_windows": self.stall_windows,
+            "verify_timeout_seconds": self.verify_timeout_seconds,
             "lease_seconds": self.lease_seconds,
             "state": self.state.value,
             "attempts": self.attempts,

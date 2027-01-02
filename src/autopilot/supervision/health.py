@@ -23,8 +23,15 @@ from typing import Any, Mapping
 
 from autopilot.core.errors import ConfigError
 from autopilot.core.ledger import Ledger, cost_summary, scrub
-from autopilot.core.process import PID_FILENAME, pid_entry_alive, read_pid_file
-from autopilot.core.state import StateStore, health_snapshot
+from autopilot.core.process import (
+    PID_FILENAME,
+    pid_entry_alive,
+    pid_entry_ticks,
+    process_alive,
+    read_pid_file,
+    supervisor_lock_held,
+)
+from autopilot.core.state import StateStore, health_snapshot, task_entries
 from .config import (
     DEFAULT_HEALTH_HOST,
     DEFAULT_HEALTH_PORT,
@@ -101,6 +108,22 @@ def _state_file_unreadable(store: StateStore) -> bool:
     return not isinstance(parsed, dict)
 
 
+def _pid_entry_unverified(entry: Mapping[str, Any] | None) -> bool:
+    """True when a live PID cannot be tied to the supervisor via ticks.
+
+    A live PID with no usable start-time identity (legacy bare integer,
+    corrupt value) may be a foreign/recycled process, so it must not be
+    reported as the running leader.
+    """
+    if entry is None or pid_entry_ticks(entry) is not None:
+        return False
+    try:
+        pid = int(entry.get("pid"))
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return process_alive(pid)
+
+
 def health_payload(
     state_dir: Path,
     *,
@@ -142,16 +165,27 @@ def health_payload(
         is_degraded = True
     pid_path = store.state_dir / PID_FILENAME
     entry = read_pid_file(pid_path)
-    leader_alive = bool(entry and pid_entry_alive(entry))
-    if entry is not None and not leader_alive and not stop_requested:
-        found.append("stale_supervisor_pid")
-        is_degraded = True
-    if entry is None and not stop_requested:
+    # Only a PID whose start ticks tie it to the live process can be published
+    # as the supervisor identity. The leader lock is a separate liveness proof:
+    # when it is held, the supervisor is alive even if the pid file is stale,
+    # but an unverifiable or foreign entry must not be reported (and must not
+    # mask a crash) as the leader.
+    pid_verified = bool(entry is not None and pid_entry_alive(entry))
+    leader_alive = pid_verified or supervisor_lock_held(state_dir)
+    if entry is not None and not pid_verified and not stop_requested:
+        unverified = _pid_entry_unverified(entry)
+        if unverified:
+            found.append("supervisor_pid_identity_unverified")
+            if not leader_alive:
+                is_degraded = True
+        elif not leader_alive:
+            found.append("stale_supervisor_pid")
+            is_degraded = True
+    if entry is None and not leader_alive and not stop_requested:
         active = any(
             isinstance(task, Mapping)
             and str(task.get("state", "")) in _ACTIVE
-            for task in (current_state.get("tasks") or [])
-            if isinstance(current_state.get("tasks"), list)
+            for task in task_entries(current_state)
         )
         if current_state.get("running") or active:
             found.append("supervisor_not_running")
@@ -165,18 +199,19 @@ def health_payload(
         issues=tuple(found),
     )
     stop_reason = str(current_state.get("stop_reason") or "")
-    if stop_requested:
-        file_reason = store.stop_reason()
-        if not stop_reason and file_reason:
-            stop_reason = file_reason
-        elif file_reason and not current_state.get("stop_reason"):
-            stop_reason = file_reason
+    if stop_requested and not stop_reason:
+        # An empty state reason falls back to the STOP file reason; a
+        # persisted state reason always wins. (The previous second branch
+        # was unreachable: ``stop_reason`` is derived from
+        # ``current_state.get("stop_reason")``, so both conditions were
+        # equivalent.)
+        stop_reason = store.stop_reason() or stop_reason
     if not stop_reason:
         stop_reason = snapshot.get("stop_reason", "")
     snapshot["stop_reason"] = stop_reason
     supervisor = dict(snapshot.get("supervisor") or {})
     supervisor["stop_reason"] = stop_reason or None
-    supervisor["pid"] = entry.get("pid") if leader_alive and entry else None
+    supervisor["pid"] = entry.get("pid") if pid_verified else None
     supervisor["leader_alive"] = leader_alive
     snapshot["supervisor"] = supervisor
     snapshot["cost"] = cost_summary(events)
