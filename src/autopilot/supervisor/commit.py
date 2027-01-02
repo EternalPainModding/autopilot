@@ -494,6 +494,29 @@ def _index_paths(workspace: Path) -> set[str]:
     return {part for part in completed.stdout.split("\0") if part}
 
 
+def _index_snapshot_marker(paths: set[str]) -> str:
+    """Encode a pre-task index path set as a newline-safe JSON array.
+
+    Paths can contain newlines, so the set must not be rejoined with "\n":
+    the parser would split a single path into several and mistake a
+    pre-existing staged-then-deleted entry for a task ghost (or vice versa).
+    """
+    return json.dumps(sorted(paths))
+
+
+def _parse_index_snapshot_marker(marker: str) -> set[str]:
+    """Decode a pre-task index path set (new JSON array or legacy newline form)."""
+    try:
+        decoded = json.loads(marker)
+    except (TypeError, ValueError):
+        decoded = None
+    if isinstance(decoded, list) and all(isinstance(part, str) for part in decoded):
+        return set(decoded)
+    # Legacy snapshots joined paths with newlines; kept so in-memory snapshots
+    # produced by older code still match the intended pre-existing index.
+    return {line for line in marker.split("\n") if line}
+
+
 def pre_task_snapshot(workspace: Path) -> dict[str, str]:
     """Capture dirty/untracked workspace paths before a harness runs.
 
@@ -504,7 +527,7 @@ def pre_task_snapshot(workspace: Path) -> dict[str, str]:
     if not is_git_workspace(Path(workspace)):
         return {}
     entries = _dirty_fingerprints(Path(workspace))
-    entries[_INDEX_SNAPSHOT_KEY] = "\n".join(_index_paths(Path(workspace)))
+    entries[_INDEX_SNAPSHOT_KEY] = _index_snapshot_marker(_index_paths(Path(workspace)))
     # The porcelain statuses above change when only the index side moves
     # (untracked -> staged, unstaged -> staged). Keep a status-independent
     # worktree signature so attribution can tell that apart from real edits.
@@ -590,9 +613,7 @@ def task_produced_paths(
     before = dict(pre_snapshot or {})
     index_marker = before.pop(_INDEX_SNAPSHOT_KEY, None)
     content_marker = before.pop(_CONTENT_SNAPSHOT_KEY, None)
-    pre_index: set[str] = set()
-    if index_marker is not None:
-        pre_index = {line for line in index_marker.split("\n") if line}
+    pre_index = _parse_index_snapshot_marker(index_marker) if index_marker is not None else set()
     content_before: dict[str, str] = {}
     if content_marker is not None:
         try:

@@ -197,6 +197,45 @@ class CommitOwnershipR23Tests(unittest.TestCase):
             self.assertNotIn("user_scratch.txt", tree)
             self.assertIn("A  user_scratch.txt", status)
 
+    def test_newline_in_pre_existing_index_path_is_not_reset(self):
+        # A pre-existing staged-then-deleted index entry whose name contains a
+        # newline must stay in the index (it is not committable and is not the
+        # task's ghost). The old index marker joined paths with newlines and
+        # split it back, so the path looked task-introduced and was reset.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _workspace(tmp)
+            ghost = "line\nname.txt"
+            (repo / ghost).write_text("pre-existing staged ghost\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            snapshot = pre_task_snapshot(repo)
+            # The task deletes the pre-existing staged file from the worktree,
+            # then stages its own normal new file (subset staging so the ghost
+            # stays in the index).
+            (repo / ghost).unlink()
+            (repo / "agent_new.py").write_text("# agent\n", encoding="utf-8")
+            _git(repo, "add", "agent_new.py")
+            result, tree, _ = _commit(
+                repo,
+                snapshot,
+                Task(
+                    id="t1",
+                    title="do work",
+                    repo=".",
+                    prompt="x",
+                    commit_required=True,
+                    verify=False,
+                    branch="feat/task",
+                ),
+            )
+            self.assertTrue(result.created)
+            self.assertIn("agent_new.py", tree)
+            # The pre-existing index ghost is preserved, not reset by the task.
+            self.assertIn(ghost, _git(repo, "ls-files", "-z").split("\0"))
+            self.assertIn(ghost, _git(repo, "diff", "--cached", "--name-only", "-z").split("\0"))
+            # The commit contains only the task file, not the ghost's ghost
+            # status or the deleted pre-existing path.
+            self.assertNotIn(ghost, tree)
+
 
 if __name__ == "__main__":
     unittest.main()
