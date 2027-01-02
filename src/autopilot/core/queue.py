@@ -154,7 +154,8 @@ class Queue:
                 restored = TaskState(str(raw_state))
             except ValueError:
                 continue
-            if restored is TaskState.STOPPED:
+            resumed_from_stop = restored is TaskState.STOPPED
+            if resumed_from_stop:
                 # A cleared STOP lets a previously stopped task resume.
                 restored = TaskState.READY
             task.state = restored
@@ -162,9 +163,15 @@ class Queue:
                 task.attempts = max(0, int(entry.get("attempts", task.attempts)))
             except (TypeError, ValueError, OverflowError):
                 pass
-            last_error = entry.get("last_error", entry.get("reason"))
-            if last_error is not None:
-                task.last_error = str(last_error)
+            if resumed_from_stop:
+                # A pause is not an error of the task: the stop stamp written
+                # when the task was marked stopped must not linger as a
+                # failure signal on the resumed (ready) task.
+                task.last_error = None
+            else:
+                last_error = entry.get("last_error", entry.get("reason"))
+                if last_error is not None:
+                    task.last_error = str(last_error)
             task.lease_owner = entry.get("lease_owner")
             try:
                 task.leased_at = (
@@ -423,21 +430,23 @@ class Queue:
         return self.transition(task_id, TaskState.BLOCKED, reason="retries_exhausted")
 
     def honor_stop(self, reason: str = "stop requested") -> int:
-        """Graceful STOP: block new work, leave active tasks running."""
+        """Graceful STOP: block new work, leave active tasks running.
+
+        Only *queued* tasks (pending/ready) are marked stopped. Failed,
+        blocked, and verified tasks keep their state and ``last_error``:
+        a pause must not erase a terminal failure record, and the resume
+        path (``restore_state``) turns every stopped task back into a
+        ready one, so stopping a non-queued task here would silently
+        resurrect it and bypass the retry policy (fail-fast tasks, exhausted
+        retries) and the explicit ``autopilot retry`` control path.
+        """
         self.stop_active = True
         stopped = 0
         for task_id in self._order:
             task = self._tasks[task_id]
-            if task.state in ACTIVE_STATES or task.state in TERMINAL_STATES:
+            if task.state not in {TaskState.PENDING, TaskState.READY}:
                 continue
-            if task.state in {
-                TaskState.PENDING,
-                TaskState.READY,
-                TaskState.FAILED,
-                TaskState.BLOCKED,
-                TaskState.VERIFIED,
-            }:
-                self.transition(task_id, TaskState.STOPPED, reason=reason)
-                stopped += 1
+            self.transition(task_id, TaskState.STOPPED, reason=reason)
+            stopped += 1
         self._record("stop", reason=reason, stopped=stopped)
         return stopped

@@ -52,8 +52,11 @@ def record_stop_effect(
     """Write the canonical STOP state and ledger effect (shared by CLI/TUI)."""
     text = str(reason or "stop requested").strip() or "stop requested"
 
-    active_states = {"claimed", "running", "verifying"}
-    terminal_states = {"done"}
+    # Only *queued* tasks are marked stopped (matches apply_stop's message and
+    # Queue.honor_stop). Active tasks run to completion; failed/blocked/verified
+    # tasks keep their state and last_error so the resume path cannot resurrect
+    # them past the retry policy or the explicit `autopilot retry` control path.
+    queued_states = {"pending", "ready"}
 
     def mutate(existing: dict[str, Any]) -> dict[str, Any]:
         existing.update(
@@ -70,7 +73,7 @@ def record_stop_effect(
                 if not isinstance(entry, dict):
                     continue
                 state = str(entry.get("state") or "")
-                if state in active_states or state in terminal_states:
+                if state not in queued_states:
                     continue
                 entry["state"] = "stopped"
                 entry["last_error"] = text
@@ -82,7 +85,7 @@ def record_stop_effect(
                 if not isinstance(entry, dict):
                     continue
                 state = str(entry.get("state") or "")
-                if state in active_states or state in terminal_states:
+                if state not in queued_states:
                     continue
                 entry["state"] = "stopped"
                 entry["last_error"] = text

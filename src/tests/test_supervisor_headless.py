@@ -337,6 +337,74 @@ class SupervisorStopTests(unittest.TestCase):
             self.assertIn("stop_after_reached", kinds)
             self.assertIn("stop", kinds)
 
+    def test_fail_fast_task_is_not_rerun_after_stop_resume_cycle(self):
+        # A STOP/resume cycle must not resurrect a fail-fast (retry=False)
+        # task: it stays FAILED across the stop, and the next run must not
+        # spend another paid harness attempt on it.
+        from autopilot.cli.controls import apply_stop
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            starts: list[str] = []
+
+            def on_start(task, workspace):
+                starts.append(task.id)
+                if task.id == "t1":
+                    return HarnessResult(
+                        completed=False,
+                        exit_code=1,
+                        error="authentication failed",
+                        error_kind="auth",
+                    )
+                return HarnessResult(completed=True, exit_code=0, summary="ok")
+
+            tasks = [
+                Task(id="t1", model="provider-a/model-a", commit_required=False),
+                Task(id="t2", model="provider-a/model-a", commit_required=False),
+            ]
+            supervisor, queue, store, ledger = _make_env(
+                tmp_path,
+                tasks,
+                harness_factory=lambda task: FakeHarness(on_start),
+            )
+            report = supervisor.run()
+            self.assertEqual(report.outcome, RunOutcome.PARTIAL_FAILURE)
+            self.assertEqual(queue.get("t1").state, TaskState.FAILED)
+            self.assertEqual(queue.get("t2").state, TaskState.DONE)
+            self.assertEqual(starts, ["t1", "t2"])
+
+            # Operator STOP, then clears it before the next run.
+            result = apply_stop(store.state_dir, "maintenance")
+            self.assertTrue(result.ok)
+            (store.state_dir / "STOP").unlink()
+            state = json.loads(store.state_path.read_text(encoding="utf-8"))
+            by_id = {task["id"]: task for task in state["tasks"]}
+            self.assertEqual(by_id["t1"]["state"], "failed")
+            self.assertIn("authentication failed", str(by_id["t1"]["last_error"]))
+
+            # Second run: t1 must not be claimed again; t2 is already done.
+            supervisor2, queue2, _store2, _ledger2 = _make_env(
+                tmp_path,
+                [
+                    Task(
+                        id="t1",
+                        model="provider-a/model-a",
+                        commit_required=False,
+                    ),
+                    Task(
+                        id="t2",
+                        model="provider-a/model-a",
+                        commit_required=False,
+                    ),
+                ],
+                harness_factory=lambda task: FakeHarness(on_start),
+            )
+            supervisor2.run()
+            self.assertEqual(starts, ["t1", "t2"])
+            self.assertEqual(queue2.get("t1").state, TaskState.FAILED)
+            self.assertEqual(queue2.get("t1").attempts, 1)
+            self.assertEqual(queue2.get("t2").state, TaskState.DONE)
+
 
 class SupervisorCostTests(unittest.TestCase):
     def test_cost_cap_unknown_estimate_blocks_before_claim(self):

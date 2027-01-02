@@ -1650,7 +1650,11 @@ def _status_body(
     failures: list[str] = []
     for task in projection.tasks:
         state = str(task.get("state") or "")
-        if state in {"failed", "blocked", "stalled"} or task.get("last_error"):
+        # Only failure states count as failures: a task may legitimately carry
+        # a last_error without being failed (e.g. the transient
+        # "stale_lease_recovered" stamp on a recovered ready task), and listing
+        # it here would misreport healthy work as broken.
+        if state in {"failed", "blocked", "stalled"}:
             reason_text = failure_summary(task) or state or "failed"
             failures.append(
                 kv(

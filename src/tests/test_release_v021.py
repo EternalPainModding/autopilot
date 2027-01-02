@@ -1084,8 +1084,17 @@ class RecoveryAndControlTests(unittest.TestCase):
                     "tasks": [
                         {"id": "pending", "state": "pending"},
                         {"id": "ready", "state": "ready"},
-                        {"id": "failed", "state": "failed"},
-                        {"id": "blocked", "state": "blocked"},
+                        {
+                            "id": "failed",
+                            "state": "failed",
+                            "last_error": "harness_failed:auth",
+                        },
+                        {
+                            "id": "blocked",
+                            "state": "blocked",
+                            "last_error": "retries_exhausted",
+                        },
+                        {"id": "verified", "state": "verified"},
                         {"id": "active", "state": "running"},
                         {"id": "done", "state": "done"},
                     ],
@@ -1095,11 +1104,21 @@ class RecoveryAndControlTests(unittest.TestCase):
             self.assertTrue(result.ok)
             self.assertIn("cooperative", result.message)
             state = json.loads((state_dir / "state.json").read_text(encoding="utf-8"))
-            by_id = {task["id"]: task["state"] for task in state["tasks"]}
-            for task_id in ("pending", "ready", "failed", "blocked"):
-                self.assertEqual(by_id[task_id], "stopped")
-            self.assertEqual(by_id["active"], "running")
-            self.assertEqual(by_id["done"], "done")
+            by_id = {task["id"]: task for task in state["tasks"]}
+            # Only queued tasks are marked stopped ...
+            for task_id in ("pending", "ready"):
+                self.assertEqual(by_id[task_id]["state"], "stopped")
+                self.assertEqual(by_id[task_id]["last_error"], "maintenance")
+            # ... active work runs to completion ...
+            self.assertEqual(by_id["active"]["state"], "running")
+            self.assertEqual(by_id["done"]["state"], "done")
+            # ... and non-queued tasks keep their state and failure records so
+            # the resume path cannot resurrect them past the retry policy.
+            self.assertEqual(by_id["failed"]["state"], "failed")
+            self.assertEqual(by_id["failed"]["last_error"], "harness_failed:auth")
+            self.assertEqual(by_id["blocked"]["state"], "blocked")
+            self.assertEqual(by_id["blocked"]["last_error"], "retries_exhausted")
+            self.assertEqual(by_id["verified"]["state"], "verified")
             self.assertEqual(state["status"], "stopped")
             self.assertEqual(state["stop_reason"], "maintenance")
             self.assertFalse(list(state_dir.glob("state.json.*.tmp")))
