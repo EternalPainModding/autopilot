@@ -59,6 +59,12 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
   the task queue and saves it (marked as recovered) instead of writing an
   empty task list that made the next run redo completed work. The quarantined
   `.corrupt` copy is preserved.
+- **Bounded ledger tail keeps boundary-aligned events:** `read_tail` dropped
+  the first line of every non-zero-offset window as "partial", even when the
+  offset landed exactly at a line boundary and the whole line was intact. The
+  health endpoint's bounded 1 MiB tail therefore under-counted the cost summary
+  and could hide stall events whenever the window began on a line boundary.
+  Only a genuinely mid-file offset drops its partial first line now.
 
 ### Tests
 
@@ -73,7 +79,11 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
   non-zero stall window and with stall disabled, a small configured verify
   budget bounding `stall_seconds: 0`, empty-commands verification still
   failing closed, and `verify_timeout_seconds` defaults/overrides plus
-  rejection of non-positive values and endless round-spec propagation.
+  rejection of non-positive values and endless round-spec propagation, plus
+  ledger bounded-tail line-boundary regressions (boundary-aligned windows keep
+  intact lines, mid-file offsets still drop the partial line, an every-offset
+  sweep pins the invariant, and boundary-aligned cost events count in the
+  health cost summary).
 
 ## [0.2.1] — 2027-01-01
 

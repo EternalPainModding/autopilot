@@ -93,7 +93,7 @@ v0.2.1 addresses the P0/P1/P2/P3 findings:
 ## Validation evidence (local/CI)
 
 - Unit/integration suite: `PYTHONPATH=src .venv/bin/python -m unittest discover -s src/tests`
-  (413 tests, OK, zero skips with `.venv`; system Python without Textual skips
+  (419 tests, OK, zero skips with `.venv`; system Python without Textual skips
   the optional Textual tests, 21 skips).
 - Release gate: `bin/autopilot-check` -> `GATE: ALL GREEN` (15 steps:
   `import`, `lockfile`, `supervision-config`, `unit`, `cli-help`, `cli-dryrun`,
