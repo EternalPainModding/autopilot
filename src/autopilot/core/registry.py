@@ -294,6 +294,25 @@ def _as_optional_int(
     return number
 
 
+def _parse_endless_stall_seconds(value: Any, field_name: str) -> float | None:
+    """Validate an endless stall window; 0 disables detection.
+
+    Mirrors the defaults/task rules: finite and >= 0, booleans rejected, and
+    numeric strings accepted (YAML often yields quoted numbers).
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ConfigError(f"{field_name} must be a number")
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ConfigError(f"{field_name} must be a number") from exc
+    if not math.isfinite(number) or number < 0:
+        raise ConfigError(f"{field_name} must be finite and >= 0")
+    return number
+
+
 def _coerce_verify(value: Any) -> bool | str:
     if isinstance(value, bool):
         return value
@@ -533,6 +552,20 @@ def _parse_endless(raw: Any) -> EndlessConfig:
                 # it here instead of silently dropping an invalid value.
                 repo_entry["stall_action"] = _validate_stall_policy(
                     repo_entry.get("stall_action"), "endless: repo stall_action"
+                )
+            if "stall_seconds" in repo_entry:
+                # Repo entries accept stall_seconds/stall_windows (docs) and
+                # malformed values must be configuration errors, not a silent
+                # fallback to the endless/defaults policy.
+                repo_entry["stall_seconds"] = _parse_endless_stall_seconds(
+                    repo_entry.get("stall_seconds"),
+                    "endless: repo stall_seconds",
+                )
+            if "stall_windows" in repo_entry:
+                repo_entry["stall_windows"] = _as_optional_int(
+                    repo_entry.get("stall_windows"),
+                    "endless: repo stall_windows",
+                    minimum=1,
                 )
             repos.append(repo_entry)
         else:

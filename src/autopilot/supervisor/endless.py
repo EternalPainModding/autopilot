@@ -11,6 +11,7 @@ supervisor modules only; no provider/TUI/legacy imports.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import tempfile
@@ -261,6 +262,44 @@ def _theme_for(
     return slug, text
 
 
+def _parse_endless_stall_seconds(
+    value: Any, field_name: str
+) -> float | None:
+    """Validate a resolved stall window (repo/endless/defaults source).
+
+    ``None`` stays unset. Mirrors the parse-time rules so a malformed value can
+    never silently fall back to a lower-precedence stall setting.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ConfigError(f"{field_name} must be a number")
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ConfigError(f"{field_name} must be a number") from exc
+    if not math.isfinite(number) or number < 0:
+        raise ConfigError(f"{field_name} must be finite and >= 0")
+    return number
+
+
+def _parse_endless_stall_windows(value: Any, field_name: str) -> int | None:
+    """Validate a resolved stall-window count (>= 1)."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ConfigError(f"{field_name} must be an integer")
+    if isinstance(value, float) and not value.is_integer():
+        raise ConfigError(f"{field_name} must be an integer")
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ConfigError(f"{field_name} must be an integer") from exc
+    if number < 1:
+        raise ConfigError(f"{field_name} must be >= 1")
+    return number
+
+
 def _model_for(
     endless: EndlessConfig, repo_entry: Mapping[str, Any], theme_entry: Any, round_number: int
 ) -> str | None:
@@ -339,9 +378,16 @@ def resolve_round_spec(
         endless_extra.get("stall_seconds", defaults.stall_seconds),
     )
     try:
-        stall_seconds_float = float(stall_seconds) if stall_seconds is not None else None
-    except (TypeError, ValueError, OverflowError):
-        stall_seconds_float = None
+        stall_seconds_float = _parse_endless_stall_seconds(
+            stall_seconds, "endless: stall_seconds"
+        )
+    except ConfigError as exc:
+        # A malformed repo value must not be silently replaced by the endless
+        # or defaults setting; surface it as a configuration error instead.
+        raise ConfigError(
+            f"endless repo entry stall_seconds must be a finite number >= 0 "
+            f"(from {stall_seconds!r})"
+        ) from exc
     stall_policy = (
         repo_entry.get("stall_policy")
         or repo_entry.get("stall_action")
@@ -356,9 +402,14 @@ def resolve_round_spec(
         endless_extra.get("stall_windows", defaults.stall_windows),
     )
     try:
-        stall_windows_int = int(stall_windows) if stall_windows is not None else None
-    except (TypeError, ValueError, OverflowError):
-        stall_windows_int = None
+        stall_windows_int = _parse_endless_stall_windows(
+            stall_windows, "endless: stall_windows"
+        )
+    except ConfigError as exc:
+        raise ConfigError(
+            f"endless repo entry stall_windows must be an integer >= 1 "
+            f"(from {stall_windows!r})"
+        ) from exc
     verify_timeout = repo_entry.get(
         "verify_timeout_seconds", defaults.verify_timeout_seconds
     )

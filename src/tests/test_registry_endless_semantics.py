@@ -10,6 +10,9 @@ got the default instead:
   ``resolve_round_spec``);
 - repo-entry ``stall_action`` (promised in PRODUCT_QUICKSTART but ignored by
   ``resolve_round_spec``, and not validated at parse time);
+- repo-entry ``stall_seconds``/``stall_windows`` (promised for repo entries
+  but silently coerced to ``None`` on malformed values, so they fell back to
+  the endless/defaults policy instead of failing closed);
 - ``defaults.stall_action`` (parked in ``defaults.extra``, never read);
 - ``defaults.stop_after`` (parked in ``defaults.extra``, never read).
 
@@ -322,6 +325,73 @@ class EndlessStallChainTests(unittest.TestCase):
         self.assertEqual(spec.stall_seconds, 3600.0)
         self.assertIsNone(spec.stall_windows)
         self.assertTrue(math.isfinite(spec.stall_seconds))
+
+
+class EndlessRepoStallValidationTests(unittest.TestCase):
+    def _repo_registry(self, **repo_extra):
+        data = _endless_registry()
+        data["endless"]["repos"][0].update(repo_extra)
+        return data
+
+    def test_repo_stall_seconds_malformed_rejected_at_parse(self):
+        for bad in (
+            "abc",
+            " ",
+            -5,
+            -0.5,
+            float("nan"),
+            float("inf"),
+            True,
+            [],
+            [1],
+            {},
+            {"a": 1},
+        ):
+            with self.subTest(bad=repr(bad)):
+                with self.assertRaises(ConfigError):
+                    _resolve(self._repo_registry(stall_seconds=bad))
+
+    def test_repo_stall_windows_malformed_rejected_at_parse(self):
+        for bad in (0, -1, 1.5, True, "x", [], [1], {}, {"a": 1}):
+            with self.subTest(bad=repr(bad)):
+                with self.assertRaises(ConfigError):
+                    _resolve(self._repo_registry(stall_windows=bad))
+
+    def test_repo_stall_seconds_zero_honored_not_replaced(self):
+        # 0 disables repo-level detection; it must not fall back to the
+        # endless/defaults window (regression: silent coercion to None).
+        data = _endless_registry(stall_seconds=90)
+        data["endless"]["repos"][0]["stall_seconds"] = 0
+        _, spec = _resolve(data)
+        self.assertEqual(spec.stall_seconds, 0.0)
+
+    def test_repo_stall_windows_reaches_spec(self):
+        data = _endless_registry(stall_seconds=90, stall_windows=3)
+        data["endless"]["repos"][0]["stall_windows"] = 2
+        _, spec = _resolve(data)
+        self.assertEqual(spec.stall_seconds, 90.0)
+        self.assertEqual(spec.stall_windows, 2)
+
+    def test_repo_valid_string_numbers_accepted(self):
+        _, spec = _resolve(
+            self._repo_registry(stall_seconds="45", stall_windows="2")
+        )
+        self.assertEqual(spec.stall_seconds, 45.0)
+        self.assertEqual(spec.stall_windows, 2)
+
+    def test_invalid_repo_stall_values_raise_in_resolve_even_without_parse(self):
+        # Defense in depth: a programmatic EndlessConfig must not silently fall
+        # back to a lower-precedence stall setting on malformed repo values.
+        registry = parse_registry_mapping(_endless_registry())
+        registry.endless.repos[0]["stall_seconds"] = "bogus"
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ConfigError):
+                resolve_round_spec(
+                    registry.endless,
+                    round_number=1,
+                    state_dir=Path(tmp),
+                    defaults=registry.defaults,
+                )
 
 
 if __name__ == "__main__":
