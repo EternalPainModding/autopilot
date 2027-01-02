@@ -409,11 +409,29 @@ def _dirty_fingerprints(workspace: Path) -> dict[str, str]:
     return entries
 
 
+_INDEX_SNAPSHOT_KEY = "\x00index"
+
+
+def _index_paths(workspace: Path) -> set[str]:
+    """Return paths present in git's index (including staged new files)."""
+    completed = _git(workspace, "ls-files", "-z")
+    if completed.returncode != 0:
+        return set()
+    return {part for part in completed.stdout.split("\0") if part}
+
+
 def pre_task_snapshot(workspace: Path) -> dict[str, str]:
-    """Capture dirty/untracked workspace paths before a harness runs."""
+    """Capture dirty/untracked workspace paths before a harness runs.
+
+    Also records the pre-task index path set under a reserved key so a path
+    the task staged and deleted can be distinguished from a pre-existing
+    index entry that was deleted in the worktree.
+    """
     if not is_git_workspace(Path(workspace)):
         return {}
-    return _dirty_fingerprints(Path(workspace))
+    entries = _dirty_fingerprints(Path(workspace))
+    entries[_INDEX_SNAPSHOT_KEY] = "\n".join(_index_paths(Path(workspace)))
+    return entries
 
 
 def _relative_exclude_prefixes(
@@ -483,7 +501,11 @@ def task_produced_paths(
     staged rename stays out of the commit.
     """
     current, renames = _dirty_entries_with_renames(Path(workspace))
-    before = pre_snapshot or {}
+    before = dict(pre_snapshot or {})
+    index_marker = before.pop(_INDEX_SNAPSHOT_KEY, None)
+    pre_index: set[str] = set()
+    if index_marker is not None:
+        pre_index = {line for line in index_marker.split("\n") if line}
     prefixes = _relative_exclude_prefixes(workspace, exclude_paths)
     produced: list[str] = []
     for path, fingerprint in sorted(current.items()):
@@ -493,9 +515,11 @@ def task_produced_paths(
             target = workspace / path
             if not (target.exists() or target.is_symlink()):
                 if not _tracked_in_head(workspace, path):
-                    if path not in before:
-                        # Introduced during the task (not part of the
-                        # pre-task snapshot): drop the stale index entry.
+                    if path not in pre_index:
+                        # Introduced by the task (staged and then deleted, or
+                        # otherwise indexed without a pre-existing index
+                        # entry): drop the stale index entry so the commit
+                        # and the index stay consistent.
                         _git(
                             workspace,
                             "reset",
@@ -504,6 +528,9 @@ def task_produced_paths(
                             path,
                             literal_pathspecs=True,
                         )
+                    # else: pre-existing index entry (the task did not stage
+                    # it); leave it untouched even when the worktree copy is
+                    # gone.
                     continue
             produced.append(path)
     # A staged rename is committed when its destination is task-owned so the

@@ -390,6 +390,95 @@ class GitSafetyTests(unittest.TestCase):
                 "scratch.tmp", _git(repo, "status", "--porcelain").stdout
             )
 
+    def test_commit_drops_index_ghost_staged_by_task_from_preexisting_untracked_file(self):
+        # Regression: an untracked file the task staged and then deleted used
+        # to count as pre-existing (it existed in the worktree before the
+        # task), so its stale index entry survived as an "AD" entry after a
+        # successful commit. Ghost cleanup must key off pre-existing index
+        # membership, not just prior worktree existence.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp), branch="experimental")
+            (repo / "tracked.txt").write_text("one\n", encoding="utf-8")
+            _git(repo, "add", "tracked.txt")
+            _git(repo, "commit", "-q", "-m", "base")
+            head_before = current_head(repo)
+            (repo / "scratch.tmp").write_text("scratch\n", encoding="utf-8")
+            snapshot = pre_task_snapshot(repo)
+            # The file is untracked before the task, so the index must not
+            # contain it when the snapshot is taken.
+            self.assertNotIn("scratch.tmp", _git(repo, "ls-files").stdout.split())
+            (repo / "tracked.txt").write_text("two\n", encoding="utf-8")
+            _git(repo, "add", "scratch.tmp")
+            (repo / "scratch.tmp").unlink()
+
+            result = commit_verified_work(
+                Task(id="t1", commit_required=True),
+                repo,
+                base_head=head_before,
+                pre_snapshot=snapshot,
+            )
+            self.assertTrue(result.commit_present, result.reason)
+            self.assertEqual(result.reason, "committed")
+            self.assertEqual(_git(repo, "show", "HEAD:tracked.txt").stdout, "two\n")
+            self.assertEqual(
+                set(
+                    _git(repo, "show", "--name-only", "--pretty=format:", "HEAD")
+                    .stdout.split()
+                ),
+                {"tracked.txt"},
+            )
+            # The task-introduced ghost is dropped; no "AD scratch.tmp" remains.
+            self.assertEqual(_git(repo, "diff", "--cached", "--name-only").stdout, "")
+            self.assertNotIn(
+                "scratch.tmp", _git(repo, "status", "--porcelain").stdout
+            )
+
+    def test_commit_leaves_preexisting_index_entry_when_task_deleted_it(self):
+        # Regression guard: a file that was staged in the index before the task
+        # and deleted in the worktree cannot be represented as a commit (it is
+        # not in HEAD); its pre-existing index entry must be left untouched
+        # instead of being reset as if the task had introduced it.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp), branch="experimental")
+            (repo / "tracked.txt").write_text("one\n", encoding="utf-8")
+            _git(repo, "add", "tracked.txt")
+            _git(repo, "commit", "-q", "-m", "base")
+            head_before = current_head(repo)
+            (repo / "brandnew.txt").write_text("staged before\n", encoding="utf-8")
+            _git(repo, "add", "brandnew.txt")
+            snapshot = pre_task_snapshot(repo)
+            self.assertIn("brandnew.txt", _git(repo, "ls-files").stdout.split())
+            (repo / "tracked.txt").write_text("two\n", encoding="utf-8")
+            (repo / "brandnew.txt").unlink()
+
+            result = commit_verified_work(
+                Task(id="t1", commit_required=True),
+                repo,
+                base_head=head_before,
+                pre_snapshot=snapshot,
+            )
+            self.assertTrue(result.commit_present, result.reason)
+            self.assertEqual(result.reason, "committed")
+            self.assertEqual(_git(repo, "show", "HEAD:tracked.txt").stdout, "two\n")
+            self.assertEqual(
+                set(
+                    _git(repo, "show", "--name-only", "--pretty=format:", "HEAD")
+                    .stdout.split()
+                ),
+                {"tracked.txt"},
+            )
+            # The pre-existing index entry is preserved (not reset by the
+            # task cleanup), even though the worktree copy is gone.
+            head_files = set(
+                _git(repo, "show", "--name-only", "--pretty=format:", "HEAD")
+                .stdout.split()
+            )
+            self.assertEqual(
+                _git(repo, "diff", "--cached", "--name-only").stdout.split(),
+                ["brandnew.txt"],
+            )
+            self.assertNotIn("brandnew.txt", head_files)
+
     def test_commit_handles_task_filename_starting_with_colon(self):
         # Regression: a produced path beginning with ":" is pathspec magic to
         # git and must be added/committed literally instead of aborting the
