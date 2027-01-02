@@ -23,6 +23,34 @@ _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bnvapi-[A-Za-z0-9_-]{16,}\b"), REDACTED),
     (re.compile(r"\bhf_[A-Za-z0-9]{16,}\b"), REDACTED),
     (re.compile(r"\bglpat-[A-Za-z0-9_-]{10,}\b"), REDACTED),
+    # Stripe secret keys (sk_live_/sk_test_) are distinct from the legacy
+    # sk- form above and must not slip through as ordinary text.
+    (re.compile(r"\bsk_(?:live|test)_[A-Za-z0-9]{16,}\b"), REDACTED),
+    # Telegram bot tokens: "<bot id>:<35-char secret>".
+    (re.compile(r"\b\d{6,}:[A-Za-z0-9_-]{25,}\b"), REDACTED),
+    # Incoming Slack webhook URLs.
+    (
+        re.compile(
+            r"https://hooks\.slack\.com/services/[A-Za-z0-9/_-]{20,}"
+        ),
+        REDACTED,
+    ),
+    # npm registry tokens often live under _authToken / _authtoken.
+    (
+        re.compile(
+            r"(?i)[\"']?_?authtoken[\"']?\s*[:=]\s*(?:\"[^\"]*\"|'[^']*'|\S+)"
+        ),
+        REDACTED,
+    ),
+    # PGP private key blocks (multi-line; also catches callers that pass
+    # already-joined text, unlike the single-line PEM pattern below).
+    (
+        re.compile(
+            r"-----BEGIN PGP PRIVATE KEY BLOCK-----[\s\S]*?"
+            r"-----END PGP PRIVATE KEY BLOCK-----"
+        ),
+        REDACTED,
+    ),
     (
         re.compile(
             r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"

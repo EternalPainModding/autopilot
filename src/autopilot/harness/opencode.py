@@ -25,7 +25,7 @@ from autopilot.core.env import minimal_env
 from autopilot.core.errors import ConfigError
 from autopilot.core.models import Task
 from .adapter import HarnessAdapter, HarnessEvent, HarnessResult, HarnessStatus
-from .redact import redact_text
+from .redact import REDACTED, redact_text
 
 _ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _COST_RE = re.compile(
@@ -34,6 +34,13 @@ _COST_RE = re.compile(
 _TOKEN_RE = re.compile(
     r"(?i)\b(input|prompt|output|completion|total)[_ ]?tokens\s*[:=]\s*([0-9]+)"
 )
+# Private-key blocks (PEM/PGP) can span lines; per-line redaction cannot see
+# the BEGIN/END pair, so the subprocess adapter tracks open blocks.
+_PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----")
+_PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----")
+# Deep-but-valid JSON should not blow the interpreter stack while looking for
+# cost/token evidence; usage payloads are shallow in practice.
+_MAX_USAGE_DEPTH = 32
 
 
 def _resolve_placeholders(
@@ -304,6 +311,7 @@ class RealOpenCodeHarness(HarnessAdapter):
         self._output_lines = 0
         self._output_bytes = 0
         self._tail: list[str] = []
+        self._key_block: list[tuple[int, str]] | None = None
         self._changed_files: tuple[str, ...] = ()
         self._summary = ""
 
@@ -333,6 +341,7 @@ class RealOpenCodeHarness(HarnessAdapter):
         self._output_lines = 0
         self._output_bytes = 0
         self._tail = []
+        self._key_block = None
         self._changed_files = ()
         self._summary = ""
         self._reader_done = False
@@ -524,6 +533,21 @@ class RealOpenCodeHarness(HarnessAdapter):
         self._output_lines += 1
         self._output_bytes += len(raw_line)
         self._parse_cost_usage(line)
+        if self._key_block is not None:
+            # Inside a private-key block: collect lines until the matching end
+            # marker so the multi-line block can be redacted as one unit.
+            self._key_block.append((self._output_lines, line))
+            if _PEM_END_RE.search(line):
+                self._emit_key_block()
+            return
+        if _PEM_BEGIN_RE.search(line) and not _PEM_END_RE.search(line):
+            # The block starts mid-line: hold it (and everything after it)
+            # until the end marker instead of emitting raw key lines.
+            self._key_block = [(self._output_lines, line)]
+            return
+        self._emit_output_line(line)
+
+    def _emit_output_line(self, line: str) -> None:
         safe = redact_text(line, limit=self.output_limit)
         self._tail.append(safe)
         if len(self._tail) > 20:
@@ -535,6 +559,24 @@ class RealOpenCodeHarness(HarnessAdapter):
                 data={"harness": self.name, "line": self._output_lines},
             )
         )
+
+    def _emit_key_block(self) -> None:
+        held, self._key_block = self._key_block, None
+        if not held:
+            return
+        # Every held line lies inside the block, so the whole block is secret;
+        # replace it line by line without re-scanning the body.
+        for seq, _ in held:
+            self._tail.append(REDACTED)
+            if len(self._tail) > 20:
+                self._tail = self._tail[-20:]
+            self._events.append(
+                HarnessEvent(
+                    kind="output",
+                    message=REDACTED,
+                    data={"harness": self.name, "line": seq},
+                )
+            )
 
     def _parse_cost_usage(self, line: str) -> None:
         parsed = False
@@ -567,12 +609,23 @@ class RealOpenCodeHarness(HarnessAdapter):
             return
         if not math.isfinite(value) or value < 0:
             return
-        self._cost_usd = value
+        # Usage evidence is monotonic for cost-cap enforcement: a later line
+        # may restate a lower cumulative total or contain a misleading text
+        # line, but it must never reduce a cost already observed.
+        if self._cost_usd is None or value > self._cost_usd:
+            self._cost_usd = value
 
-    def _walk_usage_payload(self, payload: Any, token_context: bool = False) -> None:
+    def _walk_usage_payload(
+        self,
+        payload: Any,
+        token_context: bool = False,
+        depth: int = 0,
+    ) -> None:
+        if depth > _MAX_USAGE_DEPTH:
+            return
         if isinstance(payload, list):
             for item in payload:
-                self._walk_usage_payload(item, token_context)
+                self._walk_usage_payload(item, token_context, depth + 1)
             return
         if not isinstance(payload, dict):
             return
@@ -585,9 +638,9 @@ class RealOpenCodeHarness(HarnessAdapter):
                     "tokens",
                     "token_counts",
                 }
-                self._walk_usage_payload(value, child_tokens)
+                self._walk_usage_payload(value, child_tokens, depth + 1)
             elif isinstance(value, list):
-                self._walk_usage_payload(value, token_context)
+                self._walk_usage_payload(value, token_context, depth + 1)
             elif lowered in {"cost_usd", "total_cost_usd", "amount_usd", "cost"}:
                 self._set_cost(value)
             elif lowered in {"input_tokens", "prompt_tokens"}:
@@ -641,6 +694,8 @@ class RealOpenCodeHarness(HarnessAdapter):
         if self._reader is not None:
             self._reader.join(timeout=0.5)
         self._drain_lines()
+        # A key block still open at EOF must not be emitted raw either.
+        self._emit_key_block()
         try:
             if proc.stdout is not None:
                 proc.stdout.close()
@@ -731,9 +786,11 @@ class RealOpenCodeHarness(HarnessAdapter):
             pass
 
     def _git_changed_files(self, workspace: Path) -> tuple[str, ...]:
+        # ``-z`` disables git's C-quoting of unusual paths (spaces, quotes,
+        # non-ASCII, backslashes), so reported paths are real workspace paths.
         try:
             completed = subprocess.run(
-                ["git", "status", "--porcelain"],
+                ["git", "status", "--porcelain=v1", "-z"],
                 cwd=str(workspace),
                 capture_output=True,
                 text=True,
@@ -745,12 +802,22 @@ class RealOpenCodeHarness(HarnessAdapter):
         if completed.returncode != 0:
             return ()
         changed: list[str] = []
-        for line in completed.stdout.splitlines():
-            if not line.strip():
+        entries = completed.stdout.split("\0")
+        index = 0
+        while index < len(entries):
+            entry = entries[index]
+            if not entry or len(entry) < 3:
+                index += 1
                 continue
-            path = line[3:].strip() if len(line) > 3 else line.strip()
-            if " -> " in path:
-                path = path.split(" -> ", 1)[1].strip()
+            status = entry[:2]
+            path = entry[3:]
+            if status[:1] in {"R", "C"}:
+                # -z emits rename/copy entries as "<status> <new>\0<old>\0";
+                # keep the new path and consume the old path so it is not
+                # parsed as a standalone entry.
+                index += 2 if index + 1 < len(entries) else 1
+            else:
+                index += 1
             if path:
                 changed.append(path)
         return tuple(sorted(dict.fromkeys(changed)))

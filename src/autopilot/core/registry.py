@@ -559,7 +559,16 @@ def _parse_task(
         "verify_timeout_seconds": defaults.verify_timeout_seconds,
         "lease_seconds": defaults.lease_seconds,
     }
-    merged.update({str(k): v for k, v in entry.items() if k != "state"})
+    # Explicit null means "unset": inherit the default instead of
+    # silently replacing it with 0/False/None (failing open for verify and
+    # disabling retries/commits), matching the endless repo-entry semantics.
+    merged.update(
+        {
+            str(k): v
+            for k, v in entry.items()
+            if k != "state" and v is not None
+        }
+    )
     extra = {
         str(k): v for k, v in entry.items() if k not in TASK_FIELDS and k != "state"
     }

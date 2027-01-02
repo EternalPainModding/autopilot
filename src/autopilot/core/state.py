@@ -369,26 +369,43 @@ def rebuild_state_from_ledger(
         return tasks[task_id]
 
     stop_reason: str | None = state.get("stop_reason")
+
+    def apply_transition(
+        entry: dict[str, Any], new_state: str, reason: Any
+    ) -> None:
+        old_state = str(entry.get("state") or "pending")
+        if new_state in _VALID_STATES:
+            entry["state"] = new_state
+        if new_state in {"failed", "blocked", "stopped"} and reason:
+            entry["last_error"] = str(reason)
+        elif new_state == "ready" and (
+            # A retry/requeue out of a failure state is not an error of the
+            # task; the live retry path clears last_error too. Keeping it
+            # here would report a ready task as stalled after a rebuild.
+            old_state in {"failed", "blocked", "stopped"}
+            or reason in {"retry", None}
+        ):
+            entry["last_error"] = None
+        if new_state not in _ACTIVE_STATES:
+            entry["lease_owner"] = None
+            entry["leased_at"] = None
+            entry["lease_expires_at"] = None
+
     for event in events:
         if not isinstance(event, Mapping):
             continue
         kind = event.get("kind")
         task_id = event.get("task_id")
-        if kind == "task_transition" and task_id:
+        if kind in {"task_transition", "retry_blocked"} and task_id:
             entry = ensure(str(task_id))
-            new_state = str(event.get("new") or "pending")
-            if new_state in _VALID_STATES:
-                entry["state"] = new_state
-            reason = event.get("reason")
-            if new_state in {"failed", "blocked", "stopped"} and reason:
-                entry["last_error"] = str(reason)
-            elif new_state in {"done", "ready"} and reason in {"retry", None}:
-                if new_state == "ready":
-                    entry["last_error"] = None
-            if new_state not in _ACTIVE_STATES:
-                entry["lease_owner"] = None
-                entry["leased_at"] = None
-                entry["lease_expires_at"] = None
+            if kind == "retry_blocked":
+                # ``apply_retry_blocked`` records both a task_transition and a
+                # retry_blocked event; accept the latter as a requeue so a
+                # rebuild mirrors the live retry path even without the pair.
+                new_state = str(event.get("new_state") or "ready")
+            else:
+                new_state = str(event.get("new") or "pending")
+            apply_transition(entry, new_state, event.get("reason"))
         elif kind == "start" and task_id:
             entry = ensure(str(task_id))
             try:

@@ -213,12 +213,15 @@ def parse_profiles(
     # contains ``{env:...}`` would otherwise miss and skip placeholder masking,
     # leaking resolved secret values into the public/state projection.
     resolved_raw_entries: dict[str, Any] = {}
+    resolved_templates: dict[str, str] = {}
     for raw_key, raw_spec in raw_entries.items():
         resolved_key = resolve_env_placeholders(
             str(raw_key), env, context="model profiles"
         )
         if isinstance(resolved_key, str):
             resolved_raw_entries[resolved_key] = raw_spec
+            if isinstance(raw_key, str):
+                resolved_templates[resolved_key] = raw_key
     profiles: dict[str, ModelProfile] = {}
     if isinstance(raw_profiles, Mapping):
         entries = [(str(name), spec) for name, spec in raw_profiles.items()]
@@ -237,6 +240,11 @@ def parse_profiles(
         raw_spec = resolved_raw_entries.get(name)
         if isinstance(raw_spec, Mapping):
             public: dict[str, Any] = {}
+            name_template = resolved_templates.get(name)
+            if name_template is not None and "{env:" in name_template:
+                # Keep the template, not the resolved placeholder value, in
+                # public/state projections.
+                public["name"] = name_template
             for key in ("model", "source", "provider", "notes"):
                 public[key] = _mask_profile_value(
                     raw_spec.get(key), getattr(profile, key)

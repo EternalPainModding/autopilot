@@ -452,6 +452,7 @@ def _dirty_fingerprints(workspace: Path) -> dict[str, str]:
 
 
 _INDEX_SNAPSHOT_KEY = "\x00index"
+_STAGED_SNAPSHOT_KEY = "\x00staged"
 _CONTENT_SNAPSHOT_KEY = "\x00contents"
 
 
@@ -517,6 +518,18 @@ def _parse_index_snapshot_marker(marker: str) -> set[str]:
     return {line for line in marker.split("\n") if line}
 
 
+def _staged_diff_paths(workspace: Path) -> set[str]:
+    """Paths whose index entry differs from HEAD (pre-existing staged work)."""
+    completed = _git(
+        workspace, "diff", "--name-only", "-z", "--cached", "HEAD", "--"
+    )
+    if completed.returncode != 0:
+        # Unborn HEAD or a failed diff: no pre-existing staged entry to
+        # protect, and committing cannot clobber a HEAD blob.
+        return set()
+    return {part for part in completed.stdout.split("\0") if part}
+
+
 def pre_task_snapshot(workspace: Path) -> dict[str, str]:
     """Capture dirty/untracked workspace paths before a harness runs.
 
@@ -528,6 +541,9 @@ def pre_task_snapshot(workspace: Path) -> dict[str, str]:
         return {}
     entries = _dirty_fingerprints(Path(workspace))
     entries[_INDEX_SNAPSHOT_KEY] = _index_snapshot_marker(_index_paths(Path(workspace)))
+    entries[_STAGED_SNAPSHOT_KEY] = _index_snapshot_marker(
+        _staged_diff_paths(Path(workspace))
+    )
     # The porcelain statuses above change when only the index side moves
     # (untracked -> staged, unstaged -> staged). Keep a status-independent
     # worktree signature so attribution can tell that apart from real edits.
@@ -613,7 +629,14 @@ def task_produced_paths(
     before = dict(pre_snapshot or {})
     index_marker = before.pop(_INDEX_SNAPSHOT_KEY, None)
     content_marker = before.pop(_CONTENT_SNAPSHOT_KEY, None)
+    staged_marker = before.pop(_STAGED_SNAPSHOT_KEY, None)
     pre_index = _parse_index_snapshot_marker(index_marker) if index_marker is not None else set()
+    pre_staged = (
+        _parse_index_snapshot_marker(staged_marker)
+        if isinstance(staged_marker, str)
+        else set()
+    )
+    current_index: set[str] | None = None
     content_before: dict[str, str] = {}
     if content_marker is not None:
         try:
@@ -663,6 +686,17 @@ def task_produced_paths(
                     # it); leave it untouched even when the worktree copy is
                     # gone.
                     continue
+                if path in pre_staged:
+                    # The index still holds a pre-existing staged entry and
+                    # the worktree copy is missing, so the task did not stage
+                    # a removal here. `git commit --only <path>` would commit
+                    # the deletion from the worktree and overwrite that index
+                    # entry, dropping the staged blob; exclude the path and
+                    # let the operator resolve the conflict explicitly.
+                    if current_index is None:
+                        current_index = _index_paths(workspace)
+                    if path in current_index:
+                        continue
             produced.append(path)
     # A staged rename is committed when its destination is task-owned so the
     # commit records the rename instead of committing just the destination
