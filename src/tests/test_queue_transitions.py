@@ -84,10 +84,92 @@ class QueueTransitionTests(unittest.TestCase):
         self.assertEqual(b.state, TaskState.BLOCKED)
         self.assertIn("dependency_failed:a", b.last_error or "")
 
+    def test_blocked_dependency_unblocks_after_targeted_retry(self):
+        # Regression: a dependency that fails and is retried only for itself
+        # (targeted `autopilot retry --task a`) must let its blocked
+        # dependent resume once a finishes. BLOCKED is not terminal; a plain
+        # refresh used to strand the dependent forever.
+        queue = _queue(
+            Task(id="a", retries=0),
+            Task(id="b", deps=("a",)),
+        )
+        queue.claim("a")
+        queue.start("a")
+        queue.fail("a", "boom", retry=False)  # fail-fast: terminal failure
+        queue.refresh_ready()
+        self.assertEqual(queue.get("b").state, TaskState.BLOCKED)
+        self.assertIn("dependency_failed:a", queue.get("b").last_error or "")
+
+        # Targeted retry of a only: b is still blocked (a is not done) and
+        # must not be promoted early, but a plain refresh must not strand it
+        # once a completes.
+        queue.transition("a", TaskState.READY, reason=None)
+        queue.refresh_ready()
+        self.assertEqual(queue.get("a").state, TaskState.READY)
+        self.assertEqual(queue.get("b").state, TaskState.BLOCKED)
+        self.assertIn("dependency_failed:a", queue.get("b").last_error or "")
+
+        queue.claim("a")
+        queue.start("a")
+        queue.begin_verification("a")
+        queue.mark_verified("a")
+        queue.complete("a")
+        queue.refresh_ready()
+        self.assertEqual(queue.get("b").state, TaskState.READY)
+        self.assertIsNone(queue.get("b").last_error)
+        self.assertEqual(queue.get("b"), queue.ready_tasks()[-1])
+
+    def test_retry_exhausted_task_is_not_auto_unblocked(self):
+        # A BLOCKED task that exhausted its retry budget must not be
+        # resurrected by a dependency resolving or a refresh; only an
+        # explicit targeted/full retry may requeue it.
+        queue = _queue(
+            Task(id="c"),
+            Task(id="a", retries=0, deps=("c",)),
+            Task(id="b", deps=("a",)),
+        )
+        queue.claim("c")
+        queue.start("c")
+        queue.begin_verification("c")
+        queue.mark_verified("c")
+        queue.complete("c")
+        queue.refresh_ready()
+        self.assertEqual(queue.get("c").state, TaskState.DONE)
+
+        queue.claim("a")
+        queue.start("a")
+        queue.fail("a", "boom")  # retries=0 -> BLOCKED retries_exhausted
+        queue.refresh_ready()
+        self.assertEqual(queue.get("a").state, TaskState.BLOCKED)
+        self.assertEqual(queue.get("a").last_error, "retries_exhausted")
+        self.assertEqual(queue.get("b").state, TaskState.BLOCKED)
+        # c is DONE (good terminal state) yet a must stay blocked; b stays
+        # blocked behind a even though a's own dependency is satisfied.
+        queue.refresh_ready()
+        self.assertEqual(queue.get("a").state, TaskState.BLOCKED)
+        self.assertEqual(queue.get("b").state, TaskState.BLOCKED)
+
     def test_missing_dependency_blocks(self):
         queue = _queue(Task(id="b", deps=("missing",)))
         self.assertEqual(queue.get("b").state, TaskState.BLOCKED)
         self.assertIn("missing_dependency:missing", queue.get("b").last_error or "")
+
+    def test_own_reason_blocked_task_is_not_promoted_by_refresh(self):
+        # Regression: a task blocked for its own reason (not a dependency
+        # condition) must stay blocked across refresh_ready() — otherwise
+        # every refresh resurrects it and the supervisor loops forever.
+        for reason in ("branch_refused", "verify_failed", "protected_branch"):
+            with self.subTest(reason=reason):
+                queue = _queue(Task(id="a"))
+                queue.claim("a")
+                queue.start("a")
+                queue.fail("a", reason, retry=False)  # -> FAILED
+                queue.transition("a", TaskState.BLOCKED, reason=reason)
+                queue.refresh_ready()
+                task = queue.get("a")
+                self.assertEqual(task.state, TaskState.BLOCKED)
+                self.assertEqual(task.last_error, reason)
+                self.assertEqual(queue.ready_tasks(), [])
 
     def test_retries_are_bounded(self):
         queue = _queue(Task(id="t1", retries=1))

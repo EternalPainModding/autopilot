@@ -29,6 +29,13 @@ from .models import (
 from .policy import Policy
 from .registry import parse_registry_mapping
 
+# A task blocked for one of these reasons is blocked by a dependency only;
+# refresh_ready() may re-evaluate it and promote it back to READY once the
+# dependency heals. Any other block reason (branch_refused, verify_failed,
+# retries_exhausted, ...) belongs to the task itself and stays until an
+# explicit retry.
+_DEPENDENCY_BLOCK_PREFIXES = ("dependency_failed:", "missing_dependency:")
+
 _KNOWN_FIELDS = frozenset(
     {
         "id",
@@ -280,7 +287,17 @@ class Queue:
         return task
 
     def refresh_ready(self) -> list[Task]:
-        """Promote pending tasks whose deps are done; block failed deps."""
+        """Promote pending tasks whose deps are done; block failed deps.
+
+        ``BLOCKED`` is not terminal either: when the dependency a task is
+        blocked on reaches a good terminal state, the task becomes ready
+        again. That is what lets a targeted retry of one task resume its
+        dependency chain (e.g. ``autopilot retry --task t1`` then a rerun)
+        without a full retry of everything, and it re-evaluates stale
+        blocked states restored from disk. Tasks blocked by their own
+        exhausted retry budget stay blocked: only an explicit retry
+        (targeted or full) may requeue them past the retry policy.
+        """
         promoted: list[Task] = []
         for task_id in self._order:
             task = self._tasks[task_id]
@@ -302,6 +319,35 @@ class Queue:
                 self.transition(task_id, TaskState.BLOCKED, reason=blocked_reason)
             elif not unmet:
                 promoted.append(self.transition(task_id, TaskState.READY))
+        # Re-evaluate blocked tasks: only a task whose block reason is a
+        # dependency condition can become READY again. A task blocked for its
+        # own reason (branch_refused, verify_failed, retries_exhausted, ...)
+        # must stay blocked until an explicit retry — otherwise a plain
+        # refresh would resurrect it and loop the supervisor forever.
+        for task_id in self._order:
+            task = self._tasks[task_id]
+            if task.state is not TaskState.BLOCKED:
+                continue
+            if not str(task.last_error or "").startswith(
+                _DEPENDENCY_BLOCK_PREFIXES
+            ):
+                continue
+            blocked_reason: str | None = None
+            unmet = False
+            for dep in task.deps:
+                dep_task = self._tasks.get(dep)
+                if dep_task is None:
+                    blocked_reason = f"missing_dependency:{dep}"
+                    break
+                if dep_task.state in FAILED_DEP_STATES:
+                    blocked_reason = f"dependency_failed:{dep}"
+                    break
+                if dep_task.state not in TERMINAL_STATES:
+                    unmet = True
+            if blocked_reason is None and not unmet:
+                # Reason None clears last_error on READY (see transition):
+                # resuming past a dependency is not an error of the task.
+                self.transition(task_id, TaskState.READY)
         # Detect dependency cycles among still-pending tasks and fail closed
         # instead of leaving them pending forever.
         pending = {

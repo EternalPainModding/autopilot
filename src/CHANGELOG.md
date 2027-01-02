@@ -115,6 +115,34 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
   `src/tests/test_state_recovery.py` (2 unit tests) and
   `src/tests/test_supervisor_headless.py::StopAfterBoundaryRebuildTests`
   (real runner crash window + watchdog-style rebuild).
+- **A targeted retry could strand blocked dependents:** `autopilot retry
+  --task <id>` requeued only the target while `Queue.refresh_ready`
+  promoted only PENDING tasks, so a task blocked by a dependency that was
+  retried and later finished stayed BLOCKED forever. `refresh_ready` now
+  re-evaluates BLOCKED tasks whose own block reason is a dependency
+  condition (`dependency_failed:` / `missing_dependency:`) and unblocks them
+  when every dependency is terminally good. A task blocked for its own
+  reason (`branch_refused`, `verify_failed`, `retries_exhausted`, ...) stays
+  blocked until an explicit retry — otherwise a plain refresh would
+  resurrect it and loop the supervisor forever. Covered by
+  `src/tests/test_queue_transitions.py` (2 tests) and
+  `src/tests/test_supervisor_headless.py::SupervisorDependencyRetryTests`
+  (real targeted retry + rerun completes the chain).
+- **Endless rounds ignored per-round retries and could leave READY zombie
+  tasks:** when a round failed with retries remaining, the loop moved to a
+  new theme without re-running the failed task; the failed round stayed
+  READY and a fresh process never reclaimed it. The endless loop now re-runs
+  the same round task while attempts remain, keeps the round/theme stable,
+  and counts only the final outcome toward `max_consecutive_failures` and
+  `max_rounds`; exhausted rounds block with `retries_exhausted`. Covered by
+  `src/tests/test_endless_phase.py::EndlessRoundRetryTests` (2 tests).
+- **The workspace fingerprint silently truncated at 5000 files:** edits past
+  the cap looked like no activity, so StallDetector could stop a productive
+  task and endless `check_progress` could miss progress. The walk now includes
+  every regular file (no entry cap); exclusions still prune subtrees/single
+  files. Covered by
+  `src/tests/test_stall_detection.py::WorkspaceFingerprintTests`
+  (`test_edits_beyond_five_thousand_files_are_detected`).
 ### TUI
 
 - **Free-form text is terminal-safe and layout-stable:** queue, ledger,

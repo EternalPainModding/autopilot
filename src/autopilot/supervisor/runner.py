@@ -1319,6 +1319,8 @@ class Supervisor:
         rounds = 0
         round_number = 1
         end_reason: str | None = None
+        spec = None
+        retry_task: Task | None = None
         while True:
             if self._stop_signal():
                 self._ledger("endless_stop_requested", round=round_number)
@@ -1344,13 +1346,26 @@ class Supervisor:
                 )
                 end_reason = "max_rounds"
                 break
-            spec = resolve_round_spec(
-                endless,
-                round_number=round_number,
-                state_dir=self.store.state_dir,
-                defaults=defaults,
-            )
-            task = spec.to_task()
+            is_retry = retry_task is not None
+            if is_retry:
+                task = retry_task
+                retry_task = None
+            else:
+                spec = resolve_round_spec(
+                    endless,
+                    round_number=round_number,
+                    state_dir=self.store.state_dir,
+                    defaults=defaults,
+                )
+                task = spec.to_task()
+                try:
+                    self.queue.add_task(task)
+                except PolicyError as exc:
+                    self._errors.append(str(exc))
+                    self._ledger("error", task_id=task.id, reason=str(exc))
+                    end_reason = "error"
+                    break
+                self.queue.refresh_ready()
             workspace = Path(task.repo).expanduser() if task.repo else Path.cwd()
             # Autopilot's own ledger/state/memory must not count as task
             # progress when the state directory lives inside the workspace
@@ -1358,18 +1373,14 @@ class Supervisor:
             state_exclude = [
                 Path(self.store.state_dir).expanduser().resolve()
             ]
-            before_fingerprint = workspace_fingerprint(
-                workspace, exclude_paths=state_exclude
-            )
-            before_head = current_head(workspace)
-            try:
-                self.queue.add_task(task)
-            except PolicyError as exc:
-                self._errors.append(str(exc))
-                self._ledger("error", task_id=task.id, reason=str(exc))
-                end_reason = "error"
-                break
-            self.queue.refresh_ready()
+            if not is_retry:
+                # Round-start boundary. Retries reuse it so the progress
+                # check judges the whole round instead of only the retry
+                # attempt's incremental diff.
+                before_fingerprint = workspace_fingerprint(
+                    workspace, exclude_paths=state_exclude
+                )
+                before_head = current_head(workspace)
             chain = self._model_chain(task)
             primary_model = chain[0].model if chain else None
             estimate = self._estimate_cost(task, primary_model)
@@ -1424,7 +1435,8 @@ class Supervisor:
                 self._ledger("error", task_id=task.id, reason=str(exc))
                 end_reason = "error"
                 break
-            rounds += 1
+            if not is_retry:
+                rounds += 1
             now = self._now()
             lease = (
                 task.lease_seconds
@@ -1591,6 +1603,18 @@ class Supervisor:
                     "stopped": True,
                 }
                 return dict(self._endless_summary)
+            if (
+                round_failed
+                and claimed.state is TaskState.READY
+                and claimed.attempts <= task.retries
+            ):
+                # Per-round retry: re-run the same task (same theme) before
+                # starting the next round instead of silently moving on and
+                # leaving the failed round as a READY zombie in the queue.
+                self._model_indices.pop(task.id, None)
+                retry_task = claimed
+                self._save(status="running", current_task=None, running=False)
+                continue
             if round_failed:
                 total_failures += 1
                 consecutive_failures += 1

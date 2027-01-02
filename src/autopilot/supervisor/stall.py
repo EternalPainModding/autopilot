@@ -145,9 +145,10 @@ def workspace_fingerprint(
 ) -> str:
     """Cheap deterministic workspace change fingerprint (paths/sizes/mtimes).
 
-    ``exclude_paths`` prunes whole subtrees so autopilot's own bookkeeping
-    (state, ledger, endless memory/snapshot) is not mistaken for task work
-    by callers that compare fingerprints across a task or round.
+    Every regular file under the workspace contributes to the digest (state
+    dirs passed via ``exclude_paths`` are pruned); there is no entry cap, so a
+    file is never silently dropped from the workspace as "unchanged" just
+    because it lies past some arbitrary walk limit.
     """
     root = Path(workspace)
     if not root.is_dir():
@@ -169,7 +170,6 @@ def workspace_fingerprint(
         if resolved != resolved_root:
             excludes.append(resolved)
     digest = hashlib.sha1()
-    count = 0
     for current, dirs, files in os.walk(root):
         current_path = Path(current)
         kept: list[str] = []
@@ -196,11 +196,6 @@ def workspace_fingerprint(
                 continue
             rel = str(path.relative_to(root))
             digest.update(f"{rel}:{stat.st_size}:{stat.st_mtime_ns}\n".encode())
-            count += 1
-            if count >= 5000:
-                break
-        if count >= 5000:
-            break
     return digest.hexdigest()
 
 

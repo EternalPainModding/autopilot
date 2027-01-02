@@ -223,6 +223,27 @@ class WorkspaceFingerprintTests(unittest.TestCase):
                 workspace_fingerprint(root, exclude_paths=["pkg/state"]), before
             )
 
+    def test_edits_beyond_five_thousand_files_are_detected(self):
+        # Regression: the fingerprint used to stop walking after 5000 entries,
+        # so edits to files beyond that silently looked like no activity and
+        # could stall a productive task. Every file must contribute.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for index in range(12):
+                directory = root / f"d{index:02d}"
+                directory.mkdir()
+                for offset in range(500):
+                    (directory / f"f{offset:04d}.txt").write_text(
+                        f"{index}-{offset}", encoding="utf-8"
+                    )
+            before = workspace_fingerprint(root)
+            self.assertTrue(before)
+            # The 5500th entry is past the old 5000-entry cap.
+            (root / "d11" / "f0500.txt").write_text(
+                "changed-beyond-cap", encoding="utf-8"
+            )
+            self.assertNotEqual(workspace_fingerprint(root), before)
+
 
 class StallDetectorUnitTests(unittest.TestCase):
     def test_no_activity_across_configured_windows_flags_stall(self):

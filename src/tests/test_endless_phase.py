@@ -95,6 +95,7 @@ def _run_endless(
     store_hook=None,
     state_dir: Path | None = None,
     policy: Policy | None = None,
+    retries: int | None = None,
 ):
     mapping = {
         "version": 2,
@@ -121,6 +122,8 @@ def _run_endless(
     }
     if themes is not None:
         mapping["endless"]["themes"] = themes
+    if retries is not None:
+        mapping["endless"]["retries"] = retries
     if stop_after is not None:
         mapping["stop_after"] = stop_after
     registry = parse_registry_mapping(mapping)
@@ -207,6 +210,78 @@ class EndlessRegistryTests(unittest.TestCase):
                     },
                 }
             )
+
+
+class EndlessRoundRetryTests(unittest.TestCase):
+    def test_failed_round_retries_same_task_before_next_round(self):
+        # Regression: endless rounds used to move to the next theme without
+        # retrying the failed round, leaving the failed task READY in the
+        # queue (a zombie) and ignoring the configured per-round retries.
+        attempts: list[str] = []
+
+        def behavior(task, workspace):
+            attempts.append(task.id)
+            if len(attempts) == 1:
+                return HarnessResult(
+                    completed=False, exit_code=1, summary="rate_limit exceeded"
+                )
+            return HarnessResult(completed=True, exit_code=0, summary="ok")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            _sup, report, queue, _store, _ledger, _records, _reg = _run_endless(
+                root,
+                repos=[str(repo)],
+                behavior=behavior,
+                max_consecutive_failures=3,
+                max_rounds=4,
+                retries=1,
+            )
+            self.assertEqual(report.outcome, RunOutcome.COMPLETED)
+            self.assertEqual(report.endless["end_reason"], "max_rounds")
+            self.assertEqual(
+                attempts,
+                [
+                    "endless-0001",
+                    "endless-0001",  # retry of the same round, not endless-0002
+                    "endless-0002",
+                    "endless-0003",
+                    "endless-0004",
+                ],
+            )
+            first = queue.get("endless-0001")
+            self.assertEqual(first.state, TaskState.DONE)
+            self.assertEqual(first.attempts, 2)
+
+    def test_exhausted_round_retries_block_task_and_leave_no_ready_zombie(self):
+        attempts: list[str] = []
+
+        def behavior(task, workspace):
+            attempts.append(task.id)
+            return HarnessResult(
+                completed=False, exit_code=1, summary="rate_limit exceeded"
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            _sup, _report, queue, _store, _ledger, _records, _reg = _run_endless(
+                root,
+                repos=[str(repo)],
+                behavior=behavior,
+                max_consecutive_failures=10,
+                max_rounds=3,
+                retries=2,
+            )
+            # The first round spends its retries before a second round starts.
+            self.assertEqual(attempts[:4], ["endless-0001"] * 3 + ["endless-0002"])
+            first = queue.get("endless-0001")
+            self.assertEqual(first.state, TaskState.BLOCKED)
+            self.assertEqual(first.last_error, "retries_exhausted")
+            self.assertNotEqual(first.state, TaskState.READY)
 
 
 class EndlessPhaseTests(unittest.TestCase):

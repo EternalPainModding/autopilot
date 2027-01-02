@@ -20,6 +20,7 @@ if not sys.path or sys.path[0] != _SRC:
     sys.path.insert(0, _SRC)
 
 from autopilot.core.ledger import Ledger
+from autopilot.cli.controls import apply_retry_blocked
 from autopilot.core.models import Task, TaskState
 from autopilot.core.policy import Policy
 from autopilot.core.queue import Queue
@@ -479,6 +480,89 @@ class SupervisorRestartRecoveryTests(unittest.TestCase):
             self.assertEqual(recovered[0]["old"], "running")
             self.assertEqual(recovered[0]["new"], "ready")
             self.assertEqual(store.load()["status"], "completed")
+
+
+class SupervisorDependencyRetryTests(unittest.TestCase):
+    def test_targeted_retry_resumes_blocked_dependent(self):
+        # Regression: after t1 fails terminally and the operator retries only
+        # t1, t2 (blocked by t1) must resume when t1 completes instead of
+        # being stranded in BLOCKED. This is the real
+        # `autopilot retry --task t1` + `autopilot run` flow.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            attempts: dict[str, int] = {}
+
+            def on_start(task, workspace):
+                attempts[task.id] = attempts.get(task.id, 0) + 1
+                if task.id == "t1" and attempts["t1"] == 1:
+                    return HarnessResult(
+                        completed=False, exit_code=1, summary="boom"
+                    )
+                return HarnessResult(completed=True, exit_code=0, summary="ok")
+
+            tasks = [
+                Task(
+                    id="t1",
+                    title="First",
+                    model="provider-a/model-a",
+                    commit_required=False,
+                    retries=0,
+                ),
+                Task(
+                    id="t2",
+                    title="Second",
+                    model="provider-a/model-a",
+                    deps=("t1",),
+                    commit_required=False,
+                ),
+            ]
+            supervisor, queue, store, _ledger = _make_env(
+                tmp_path,
+                tasks,
+                harness_factory=lambda task: FakeHarness(on_start),
+            )
+            report = supervisor.run()
+            self.assertEqual(report.outcome, RunOutcome.PARTIAL_FAILURE)
+            self.assertIn(queue.get("t1").state, (TaskState.FAILED, TaskState.BLOCKED))
+            # t2 must be blocked by t1's terminal failure and stay stuck
+            # behind a targeted retry that only requeues t1.
+            self.assertEqual(queue.get("t2").state, TaskState.BLOCKED)
+
+            # Targeted retry of t1 only.
+            retried = apply_retry_blocked(store.state_dir, task_id="t1")
+            self.assertTrue(retried.ok)
+            by_id = {t["id"]: t for t in store.load()["tasks"]}
+            self.assertEqual(by_id["t1"]["state"], "ready")
+            self.assertEqual(by_id["t2"]["state"], "blocked")
+
+            # New process/rider over the same state: t1 must finish and t2
+            # must resume automatically once t1 is done.
+            supervisor2, queue2, _store2, _ledger2 = _make_env(
+                tmp_path,
+                [
+                    Task(
+                        id="t1",
+                        title="First",
+                        model="provider-a/model-a",
+                        commit_required=False,
+                        retries=0,
+                    ),
+                    Task(
+                        id="t2",
+                        title="Second",
+                        model="provider-a/model-a",
+                        deps=("t1",),
+                        commit_required=False,
+                    ),
+                ],
+                harness_factory=lambda task: FakeHarness(on_start),
+            )
+            report2 = supervisor2.run()
+            self.assertEqual(report2.outcome, RunOutcome.COMPLETED)
+            self.assertEqual(attempts["t1"], 2)
+            self.assertEqual(attempts["t2"], 1)
+            self.assertEqual(queue2.get("t1").state, TaskState.DONE)
+            self.assertEqual(queue2.get("t2").state, TaskState.DONE)
 
 
 class SupervisorCostTests(unittest.TestCase):
