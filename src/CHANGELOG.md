@@ -73,6 +73,16 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
   index while HEAD still contained it. The commit now records the rename's
   source when the destination is task-owned; an untouched pre-existing staged
   rename still stays out of the task commit.
+- **Endless-level verification budgets now apply and validate:**
+  `verify_timeout_seconds` at the endless level was parsed into
+  `EndlessConfig.extra` (like the other endless overrides) but never read by
+  `resolve_round_spec`, so it silently fell through to the defaults while repo
+  entries honored it. The endless block now resolves repo entry > endless
+  level > defaults, validates the value at load (booleans/non-finite/
+  non-positive/containers rejected, numeric strings accepted, explicit null
+  still falls through), and programmatic configs reject a malformed endless
+  value up front even when a repo entry overrides it.
+
 - **TUI renders display cells, not code points:** CJK/Hangul text, emoji ZWJ
   sequences, flags, keycaps, variation selectors, and combining marks were
   counted per character, misaligning columns and overflowing widths. Rendering

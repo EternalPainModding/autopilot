@@ -163,9 +163,9 @@ Key fields:
   `max_consecutive_failures`, `sleep_seconds`, `themes`,
   `snapshot_before_start`, `check_progress`, `max_rounds`. Repo entries and
   the endless block also accept `stall_seconds`, `stall_policy`/`stall_action`,
-  and `stall_windows`; repo entries may additionally override `model`,
-  `branch`, `harness`, `verify_commands`, `verify`, `commit_required`,
-  `retries`, `verify_timeout_seconds`, and `fallback_model` per round.
+  `stall_windows`, and `verify_timeout_seconds`; repo entries may additionally
+  override `model`, `branch`, `harness`, `verify_commands`, `verify`,
+  `commit_required`, `retries`, and `fallback_model` per round.
   These settings and the endless-level overrides resolve repo entry > endless
   level > defaults for every endless round, and malformed values are
   configuration errors (exit `2` before any paid attempt). Programmatic
