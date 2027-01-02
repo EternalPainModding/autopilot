@@ -11,6 +11,14 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
 
 ### Fixed
 
+- **Programmatic endless `extra` must be a mapping:** `resolve_round_spec` read
+  endless-level `models` from `extra` directly while its stall lookups coerced
+  a non-mapping to an empty mapping, so a programmatic `EndlessConfig` with a
+  number, bool, string, list, or other object raised a bare `TypeError` or
+  silently dropped overrides (for example, a `models` value hidden behind a
+  list item). It now raises one actionable `ConfigError` before any override
+  is read, while valid mapping extras still validate and resolve the models
+  rotation and stall policy exactly as before.
 - **Programmatic endless stall policies get the same fail-closed validation as YAML:**
   `resolve_round_spec` resolved repo-entry and endless-level
   `stall_policy`/`stall_action` with a truthiness chain, so a programmatic

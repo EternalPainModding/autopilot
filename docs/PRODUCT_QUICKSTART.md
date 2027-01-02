@@ -172,7 +172,11 @@ Key fields:
   `EndlessConfig` values are revalidated when each round resolves, including
   repo-level `stall_policy`/`stall_action`: `None`/blank means unset and falls
   through, while non-strings and unknown names are configuration errors (the
-  same rule as YAML). A per-round model
+  same rule as YAML). Programmatic `EndlessConfig.extra` itself must remain
+  a mapping of override names to values; a non-mapping (number, bool, string,
+  list, or object) is a configuration error, so a programmatic config cannot
+  silently drop endless-level `models`/stall overrides or surface an opaque
+  indexing error. A per-round model
   is the theme model (when the theme defines one), else the repo `model`,
   else the endless `models` entry for that round, else the endless `model`.
   `models` accepts a string (single model) or a list of non-empty strings;
