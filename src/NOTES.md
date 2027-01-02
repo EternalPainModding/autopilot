@@ -785,8 +785,10 @@ document update).
   never mutated) and surfaced as an actionable message (`repair the file or
   rebuild from the ledger with 'autopilot run --rebuild-state'`) in the header
   token `state=unreadable`, the Queue empty state, and the Status view
-  `state_error` row. `AutopilotApp.snapshot_text()` now uses the terminal size
-  so plain snapshots match the responsive widget rendering. Failure summaries now also cover `retries_exhausted`,
+  `state_error` row. `AutopilotApp.snapshot_text()` now passes the header,
+  body, and footer widths and the terminal height so plain snapshots match
+  the responsive widget rendering, including display-cell measurement and
+  short-terminal chrome retention. Failure summaries now also cover `retries_exhausted`,
   missing/dependency failures, and auth/config errors. Control exceptions show
   `failed: ... — inspect Status view`.
 

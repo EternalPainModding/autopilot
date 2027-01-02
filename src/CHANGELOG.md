@@ -39,6 +39,29 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
   index while HEAD still contained it. The commit now records the rename's
   source when the destination is task-owned; an untouched pre-existing staged
   rename still stays out of the task commit.
+- **TUI renders display cells, not code points:** CJK/Hangul text, emoji ZWJ
+  sequences, flags, keycaps, variation selectors, and combining marks were
+  counted per character, misaligning columns and overflowing widths. Rendering
+  now uses a stdlib cluster-aware display-width helper (wide glyphs = 2 cells),
+  table columns align, and truncation/wrapping never exceed the requested
+  width. `AutopilotApp.snapshot_text()` passes the live header/body/footer
+  widths and height so plain snapshots match the widget geometry, and
+  `render_screen` preserves header/status/footer chrome on very short
+  terminals by dropping body rows first instead of tail-clipping the whole
+  screen.
+- **Commit keeps task deliverables left after a harness commit:** when the
+  agent committed some work and then left task-owned files behind (for example
+  `git commit -am` with a new untracked deliverable), any HEAD move was treated
+  as the complete task result and the leftovers were dropped while the task
+  still reported success. `commit_verified_work` now compares against the
+  pre-task snapshot, commits the remaining task-owned paths on top of the
+  harness commit, and stays conservative (`harness_commit_detected`) when the
+  base or snapshot is unknown.
+- **Commit sees mode-only changes on pre-existing staged renames:** comparing
+  the worktree with the index hides chmods, and a staged rename can mask a
+  mode change on its destination, so a task's executable bit could fail to
+  reach HEAD. Fingerprints now also include index-vs-HEAD mode deltas
+  (`:imode:`), making that staged change visible and committing it.
 - **Read-only projections show tasks stored as a mapping:** sanitized state
   accepts a `tasks` mapping keyed by task id (and flattens it on the next
   write), but TUI/headless/health read-only projections read only list-shaped
@@ -165,7 +188,10 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
   ledger bounded-tail line-boundary regressions (boundary-aligned windows keep
   intact lines, mid-file offsets still drop the partial line, an every-offset
   sweep pins the invariant, and boundary-aligned cost events count in the
-  health cost summary), plus cost-cap spent enforcement with unknown
+  health cost summary), plus display-cell rendering and snapshot/header/
+  body/footer width parity, short-terminal chrome retention, harness-commit
+  leftover deliverables, and index-vs-HEAD mode deltas on pre-existing staged
+  renames, plus cost-cap spent enforcement with unknown
   estimates (over-cap spend blocks, zero-estimate consistency across
   boundaries, spent validation without an estimate, inert without a cap,
   unchanged strict-estimate mode, and a pre-claim block through
