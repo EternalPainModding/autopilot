@@ -11,6 +11,16 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
 
 ### Fixed
 
+- **Health no longer publishes an unverified/foreign supervisor PID:** a
+  `supervisor.pid` entry with missing or invalid start ticks can name a recycled
+  foreign process, so it is never reported as `supervisor.pid` merely because
+  the held leader lock proves some supervisor is alive. A verified entry is
+  still reported normally; an unverifiable live entry adds
+  `supervisor_pid_identity_unverified` (with a null `supervisor.pid`) while the
+  lock keeps health from looking dead, and the previous degraded behavior is
+  preserved when neither the entry nor the lock proves the leader. Covered by
+  `src/tests/test_bughunt_r28_health_pid_identity.py` (4 regression tests with
+  a two-process lock holder/foreign PID harness).
 - **Programmatic endless `extra` must be a mapping:** `resolve_round_spec` read
   endless-level `models` from `extra` directly while its stall lookups coerced
   a non-mapping to an empty mapping, so a programmatic `EndlessConfig` with a

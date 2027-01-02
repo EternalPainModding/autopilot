@@ -107,7 +107,14 @@ projections to `degraded`/not-ready with a `state_unreadable` issue, and a run
 that ended `stalled`/`cost_stopped` with no active task degrades the same way;
 an active task (`running`) or STOP (`stopped`) still wins. The TUI Status view
 shows the same health details plus alert counts, last alert, delivery failures,
-and the configured endpoint/dedupe window.
+and the configured endpoint/dedupe window. `/health` deliberately reads a
+bounded ledger tail (1 MiB / 2000 events) so probes stay cheap on long runs;
+its cost/stall figures can therefore differ from a full-ledger summary (TUI/
+headless) by design, so use a full-ledger summary when exact cumulative totals
+matter. A `supervisor.pid` entry without valid start ticks is not published as
+the supervisor identity: the leader lock still proves liveness, but the entry
+may name a recycled process, so `supervisor.pid` is null and the issue
+`supervisor_pid_identity_unverified` is reported.
 
 ### Alerting
 
