@@ -29,9 +29,10 @@ from autopilot.core.ledger import Ledger, redact_text
 from autopilot.core.process import (
     PID_FILENAME,
     clear_pid_file,
-    pid_entry_alive,
     process_group_alive,
     read_pid_file,
+    supervisor_leader_alive,
+    supervisor_lock_held,
     terminate_process_group,
 )
 from autopilot.core.state import StateStore
@@ -335,6 +336,12 @@ class WatchdogHooks:
         return bool(tasks_path is not None and tasks_path.exists())
 
     def _recover_stale_tasks(self, state: dict[str, Any]) -> int:
+        if supervisor_lock_held(self.state_dir):
+            # A live leader owns queue reconciliation: requeueing its tasks
+            # would duplicate work. The flock (released automatically on
+            # leader exit) is authoritative even when the exported
+            # active_pgid or PID entry is stale/missing.
+            return 0
         tasks = state.get("tasks")
         if not isinstance(tasks, list):
             return 0
@@ -373,6 +380,11 @@ class WatchdogHooks:
         self, state: dict[str, Any], *, stopped: bool
     ) -> tuple[bool, int | None]:
         if stopped:
+            return False, None
+        if supervisor_lock_held(self.state_dir):
+            # A live supervisor's active_pgid is not an orphan; killing it
+            # would disrupt running work. The lock is authoritative even if
+            # the exported active_pgid/pid entry are stale.
             return False, None
         raw_pgid = state.get("active_pgid")
         if raw_pgid is None:
@@ -564,7 +576,7 @@ class WatchdogHooks:
 
         pid_path = self.state_dir / PID_FILENAME
         pid_entry = read_pid_file(pid_path)
-        if pid_entry is not None and pid_entry_alive(pid_entry):
+        if supervisor_leader_alive(pid_entry, self.state_dir):
             self._log(f"fix no-op: supervisor alive pid={pid_entry.get('pid')}")
             return WatchdogReport(
                 action="none",
@@ -579,7 +591,9 @@ class WatchdogHooks:
                     else None
                 ),
             )
-        if pid_entry is not None and not pid_entry_alive(pid_entry):
+        if pid_entry is not None and not supervisor_leader_alive(
+            pid_entry, self.state_dir
+        ):
             try:
                 stale_pid = int(pid_entry.get("pid"))
             except (TypeError, ValueError):
@@ -603,15 +617,20 @@ class WatchdogHooks:
         if recovered:
             self.store.save(state)
             self._log(f"requeued {recovered} stale active task(s)")
+        # Re-read after any non-restarting repair (stale PID clear, orphan
+        # cleanup, stale recovery) so the report reflects post-repair state.
+        # Returning the pre-repair snapshot would report a cleared stale PID
+        # (and its degraded issue) as still present.
+        recomputed = self.check()
         if not self._needs_restart(state, tasks_path):
             if orphan_pgid is not None:
                 return WatchdogReport(
                     action="orphan_cleaned",
-                    health=check.health,
+                    health=recomputed.health,
                     stopped=False,
-                    issues=check.issues,
+                    issues=recomputed.issues,
                     detail=f"orphaned process group {orphan_pgid} cleaned",
-                    healthy=check.healthy,
+                    healthy=recomputed.healthy,
                 )
             detail = (
                 "cleared stale active_pgid"
@@ -621,21 +640,21 @@ class WatchdogHooks:
             self._log(f"fix no-op: {detail}")
             return WatchdogReport(
                 action="none",
-                health=check.health,
+                health=recomputed.health,
                 stopped=False,
-                issues=check.issues,
+                issues=recomputed.issues,
                 detail=detail,
-                healthy=check.healthy,
+                healthy=recomputed.healthy,
             )
         if tasks_path is None:
             self._log("fix no-op: no tasks file found for restart")
             return WatchdogReport(
                 action="none",
-                health=check.health,
+                health=recomputed.health,
                 stopped=False,
-                issues=check.issues + ("tasks_file_missing",),
+                issues=recomputed.issues + ("tasks_file_missing",),
                 detail="no tasks file found for restart",
-                healthy=check.healthy,
+                healthy=False,
             )
 
         wd_state = self._load_watchdog_state()
@@ -659,7 +678,7 @@ class WatchdogHooks:
                 action="restart_suppressed",
                 health=HealthStatus.DEGRADED.value,
                 stopped=False,
-                issues=check.issues + ("restart_limit_reached",),
+                issues=recomputed.issues + ("restart_limit_reached",),
                 detail=(
                     f"restart suppressed after {failures} consecutive failures; "
                     "inspect logs and clear watchdog-state.json"
@@ -668,7 +687,9 @@ class WatchdogHooks:
             )
 
         crash_detected = bool(
-            (pid_entry is not None and not pid_entry_alive(pid_entry))
+            (pid_entry is not None and not supervisor_leader_alive(
+                pid_entry, self.state_dir
+            ))
             or any(
                 issue in check.issues
                 for issue in ("stale_supervisor_pid", "supervisor_not_running")
@@ -701,13 +722,29 @@ class WatchdogHooks:
             wd_state["suppressed_alerted"] = False
             self._save_watchdog_state(wd_state)
             self._log(f"restart ok pid={child_pid} rc={rc}")
+            if _wait_for_supervisor_leader(self.state_dir, child_pid):
+                # Return a fresh report now that the new leader is verifiable;
+                # the pre-repair snapshot can still show the cleared stale
+                # PID (and its degraded issue).
+                recomputed = self.check()
+                health = recomputed.health
+                issues = recomputed.issues
+                healthy = recomputed.healthy
+            else:
+                health = (
+                    HealthStatus.RUNNING.value
+                    if rc == 0 and child_pid
+                    else recomputed.health
+                )
+                issues = recomputed.issues
+                healthy = True
             return WatchdogReport(
                 action="restarted",
-                health=HealthStatus.RUNNING.value if rc == 0 and child_pid else check.health,
+                health=health,
                 stopped=False,
-                issues=check.issues,
+                issues=issues,
                 detail=f"restarted supervisor pid={child_pid}",
-                healthy=True,
+                healthy=healthy,
                 pid=child_pid,
             )
         failures += 1
@@ -759,6 +796,26 @@ class WatchdogHooks:
             if index + 1 < iterations and interval_s > 0:
                 time.sleep(interval_s)
         return reports
+
+
+def _wait_for_supervisor_leader(
+    state_dir: Path, pid: int, *, timeout_s: float = 2.0
+) -> bool:
+    """Wait until the state dir publishes ``pid`` as the live leader."""
+    deadline = time.monotonic() + timeout_s
+    pid_path = Path(state_dir) / PID_FILENAME
+    while True:
+        entry = read_pid_file(pid_path)
+        if entry is not None:
+            try:
+                current = int(entry.get("pid"))
+            except (TypeError, ValueError, OverflowError):
+                current = -1
+            if current == int(pid) and supervisor_leader_alive(entry, state_dir):
+                return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.02)
 
 
 def _resolve_state_dir(raw: str | None) -> Path:

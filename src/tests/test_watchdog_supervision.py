@@ -32,6 +32,8 @@ from autopilot.core.process import (
     process_group_alive,
     process_start_ticks,
     read_pid_file,
+    supervisor_leader_alive,
+    supervisor_lock_held,
     write_pid_file,
 )
 from autopilot.core.state import StateStore
@@ -146,6 +148,111 @@ class ProcessSafetyTests(unittest.TestCase):
             self.assertFalse(pid_entry_alive(entry))
             self.assertTrue(clear_pid_file(pid_path))
             self.assertIsNone(read_pid_file(pid_path))
+
+    def test_unverifiable_pid_is_not_leader_unless_lock_held(self):
+        # A live PID without start ticks cannot be tied to a process, so it
+        # must not mask a dead supervisor. The leader lock remains a valid
+        # positive proof when it is held.
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            (state_dir / PID_FILENAME).write_text(
+                json.dumps({"pid": os.getpid(), "started_at": "legacy"}),
+                encoding="utf-8",
+            )
+            entry = read_pid_file(state_dir / PID_FILENAME)
+            self.assertIsNotNone(entry)
+            self.assertFalse(pid_entry_alive(entry))
+            self.assertFalse(supervisor_leader_alive(entry, state_dir))
+
+            lock = LeaderLock(state_dir)
+            self.assertTrue(lock.acquire())
+            try:
+                self.assertTrue(supervisor_leader_alive(entry, state_dir))
+            finally:
+                lock.release()
+
+            # With real start ticks the same live process is a verified leader.
+            write_pid_file(
+                state_dir / PID_FILENAME,
+                {"pid": os.getpid(), "start_ticks": process_start_ticks(os.getpid())},
+            )
+            entry = read_pid_file(state_dir / PID_FILENAME)
+            self.assertIsNotNone(entry)
+            self.assertTrue(supervisor_leader_alive(entry, state_dir))
+
+    def test_fix_clears_unverified_live_pid_without_restarting(self):
+        # A live PID without usable identity must not be treated as the running
+        # leader: fix should clear the untrusted entry instead of no-op'ing.
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            StateStore(state_dir).save(
+                {"status": "idle", "running": False, "tasks": []}
+            )
+            (state_dir / PID_FILENAME).write_text(
+                json.dumps({"pid": os.getpid(), "started_at": "legacy"}),
+                encoding="utf-8",
+            )
+            hooks = WatchdogHooks(state_dir, tasks_path=None)
+            before = hooks.check()
+            self.assertEqual(before.health, "degraded")
+            self.assertIn("supervisor_pid_identity_unverified", before.issues)
+            report = hooks.fix()
+            self.assertEqual(report.action, "none")
+            self.assertFalse((state_dir / PID_FILENAME).exists())
+            after = hooks.check()
+            self.assertEqual(after.health, "idle")
+            self.assertEqual(after.issues, ())
+
+    def test_fix_skips_cleanup_and_requeue_when_leader_lock_held(self):
+        # A live leader is authoritative even when the PID entry is dead: its
+        # active_pgid must not be killed and its unexpired lease must not be
+        # requeued (that would duplicate running work).
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            child = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                start_new_session=True,
+            )
+            try:
+                time.sleep(0.05)
+                self.assertTrue(process_group_alive(child.pid))
+                now = time.time()
+                StateStore(state_dir).save(
+                    {
+                        "status": "running",
+                        "running": True,
+                        "current_task": "t1",
+                        "active_pgid": child.pid,
+                        "tasks": [
+                            {
+                                "id": "t1",
+                                "state": "running",
+                                "lease_owner": "supervisor",
+                                "leased_at": now,
+                                "lease_expires_at": now + 3600,
+                            }
+                        ],
+                    }
+                )
+                (state_dir / PID_FILENAME).write_text(
+                    json.dumps({"pid": 9999999, "start_ticks": 1}),
+                    encoding="utf-8",
+                )
+                lock = LeaderLock(state_dir)
+                self.assertTrue(lock.acquire())
+                try:
+                    hooks = WatchdogHooks(state_dir, tasks_path=None)
+                    report = hooks.fix()
+                    self.assertEqual(report.action, "none")
+                    self.assertTrue(process_group_alive(child.pid))
+                    task = StateStore(state_dir).load()["tasks"][0]
+                    self.assertEqual(task["state"], "running")
+                    self.assertIsNotNone(task.get("lease_expires_at"))
+                finally:
+                    lock.release()
+            finally:
+                child.kill()
+                child.wait(timeout=5)
 
     def test_orphan_process_group_is_cleaned_and_alerted(self):
         with tempfile.TemporaryDirectory() as tmp:

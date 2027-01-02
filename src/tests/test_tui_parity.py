@@ -27,6 +27,11 @@ from autopilot.cli.controls import apply_cost_brake, apply_restart_stalled, appl
 from autopilot.cli.headless_summary import summarize_state_dir
 from autopilot.cli.main import ExitCode, main
 from autopilot.core.ledger import Ledger
+from autopilot.core.process import (
+    PID_FILENAME,
+    process_start_ticks,
+    write_pid_file,
+)
 from autopilot.core.state import StateStore
 from autopilot.supervision.health import health_payload
 from autopilot.tui import (
@@ -373,8 +378,16 @@ class TuiParityTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            # A live leader makes the health projection unambiguous.
-            (state_dir / "supervisor.pid").write_text(str(os.getpid()), encoding="utf-8")
+            # A live leader makes the health projection unambiguous. Write the current
+            # PID file format (with start ticks): a bare integer cannot be tied
+            # to a process and must not be trusted as leader identity.
+            write_pid_file(
+                state_dir / PID_FILENAME,
+                {
+                    "pid": os.getpid(),
+                    "start_ticks": process_start_ticks(os.getpid()),
+                },
+            )
             summary = summarize_state_dir(state_dir)
             self.assertEqual(summary["status"], "running")
             self.assertEqual(summary["current_task"], "t1")

@@ -238,22 +238,90 @@ def clear_pid_file(path: Path, *, expected_pid: int | None = None) -> bool:
     return True
 
 
+def _valid_start_ticks(value: Any) -> int | None:
+    """Return integer start ticks from a pid entry, or None if unusable.
+
+    Bools and unparseable values are deliberately not coerced: a corrupt
+    ``start_ticks`` must not silently become "any live PID counts".
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def pid_entry_ticks(entry: Mapping[str, Any] | None) -> int | None:
+    """Return the recorded start ticks for a pid entry, if usable."""
+    if not isinstance(entry, Mapping):
+        return None
+    return _valid_start_ticks(entry.get("start_ticks"))
+
+
 def pid_entry_alive(entry: Mapping[str, Any] | None) -> bool:
+    """True only when the entry's PID still holds the recorded identity.
+
+    A missing or unparseable ``start_ticks`` cannot tie the PID to a process,
+    so it is not treated as proof of liveness: a reused or foreign PID would
+    otherwise mask a dead supervisor.
+    """
     if not isinstance(entry, Mapping):
         return False
-    raw_pid = entry.get("pid")
-    raw_ticks = entry.get("start_ticks")
-    ticks: int | None = None
-    if raw_ticks is not None and not isinstance(raw_ticks, bool):
-        try:
-            ticks = int(raw_ticks)
-        except (TypeError, ValueError):
-            ticks = None
+    ticks = _valid_start_ticks(entry.get("start_ticks"))
+    if ticks is None:
+        return False
     try:
-        pid = int(raw_pid)
-    except (TypeError, ValueError):
+        pid = int(entry.get("pid"))
+    except (TypeError, ValueError, OverflowError):
         return False
     return process_alive(pid, start_ticks=ticks)
+
+
+def supervisor_lock_held(state_dir: Path) -> bool:
+    """True while the supervisor leader lock is held by a live leader.
+
+    ``flock`` is released automatically when the leader exits, so a held lock
+    is positive proof of a running supervisor even if the PID file is stale,
+    missing, or lacks start-time identity. A free or missing lock proves no
+    live leader.
+    """
+    path = Path(state_dir) / LOCK_FILENAME
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+def supervisor_leader_alive(
+    entry: Mapping[str, Any] | None, state_dir: Path
+) -> bool:
+    """True when a live supervisor leader can be proven.
+
+    A verified PID entry (matching start ticks) is authoritative. When it is
+    missing/unverifiable, the leader lock is the fallback: a held lock proves
+    a live leader, while a free lock means the PID entry cannot be trusted
+    (a live but foreign PID with an unverifiable entry must not mask a crash).
+    """
+    if entry is not None:
+        ticks = pid_entry_ticks(entry)
+        if ticks is not None:
+            try:
+                pid = int(entry.get("pid"))
+            except (TypeError, ValueError, OverflowError):
+                pid = None
+            if pid is not None and process_alive(pid, start_ticks=ticks):
+                return True
+    return supervisor_lock_held(state_dir)
 
 
 def pid_entry_pgid(entry: Mapping[str, Any] | None) -> int | None:
@@ -324,11 +392,14 @@ __all__ = [
     "clear_pid_file",
     "pid_entry_alive",
     "pid_entry_pgid",
+    "pid_entry_ticks",
     "process_alive",
     "process_group_alive",
     "process_start_ticks",
     "process_state",
     "read_pid_file",
+    "supervisor_leader_alive",
+    "supervisor_lock_held",
     "terminate_process_group",
     "write_pid_file",
 ]
