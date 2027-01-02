@@ -181,6 +181,14 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
   invalid value was not rejected. Repo entries now validate `stall_action` at
   parse time and resolve it under the same repo > endless > defaults
   precedence, with an explicit repo `stall_policy` still winning.
+- **Endless repo entries reject malformed stall windows:** repo entries accept
+  `stall_seconds`/`stall_windows` (with `stall_seconds: 0` disabling detection,
+  like endless levels), but malformed values were silently coerced to `None`
+  per round, falling back to the endless/defaults policy instead of failing
+  closed. `_parse_endless` now validates repo values at load (finite >= 0 /
+  integer >= 1, booleans rejected, numeric strings still accepted) and
+  `resolve_round_spec` fails closed on programmatic configs too, so bad config
+  exits `2` before any paid attempt.
 
 - **Status projection and watchdog/command regressions:** expanded-glyph style
   span remapping, resolved status parity across TUI/headless/health (including
@@ -239,7 +247,12 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
   sweep proving no unhandled exceptions), plus repo-level `stall_action`
   reaching the endless round spec (with explicit repo `stall_policy` still
   winning and invalid aliases failing closed at parse instead of silently
-  falling back).
+  falling back), plus repo-level `stall_seconds`/`stall_windows` validation:
+  malformed values (non-numeric, non-finite, negative, booleans, non-integral
+  or zero window counts) rejected at parse, repo `0` honored instead of
+  replaced, numeric strings accepted, repo windows reaching the round spec,
+  and a programmatic `EndlessConfig` failing closed in `resolve_round_spec`
+  instead of silently falling back).
 
 ## [0.2.1] — 2027-01-01
 
