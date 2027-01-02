@@ -101,7 +101,11 @@ outside common dev/proxy ports to avoid collisions; override with `--host`,
 `--port`, `AUTOPILOT_HEALTH_HOST`, or
 `AUTOPILOT_HEALTH_PORT`. The payload exposes supervisor state, current task,
 STOP reason, stall status, cost summary, and issues — never secrets. Statuses:
-`idle`, `running`, `degraded`, `stopped` (STOP always wins). The TUI Status view
+`idle`, `running`, `degraded`, `stopped` (STOP always wins). A corrupt (not
+merely missing) `state.json` degrades the payload and the read-only TUI/headless
+projections to `degraded`/not-ready with a `state_unreadable` issue, and a run
+that ended `stalled`/`cost_stopped` with no active task degrades the same way;
+an active task (`running`) or STOP (`stopped`) still wins. The TUI Status view
 shows the same health details plus alert counts, last alert, delivery failures,
 and the configured endpoint/dedupe window.
 

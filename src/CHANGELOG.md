@@ -311,6 +311,23 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
   documents unchanged pre-existing dirty/untracked files as excluded from a
   commit even when a harness stages them with `git add -A`; README.de.md now
   carries the same statement, keeping the translated front page in sync.
+- **Read-only projections no longer report a healthy idle run for corrupt
+  state:** `StateStore.read_state()` returns `{}` for an unparseable or
+  non-object `state.json`, which is indistinguishable from a missing state
+  file. Both the TUI projection and the headless summary passed that empty
+  state to `health_snapshot`, so corrupt state silently showed `idle`/ready
+  in the summary and TUI while only `autopilot health` reported
+  `state_unreadable`. Read-only projections now detect the unreadable file
+  (without quarantining or rewriting it), report the run status and health as
+  `degraded`/not-ready with the `state_unreadable` issue (matching
+  `autopilot health`), while a missing state file still projects as idle.
+- **Stalled/cost-stopped runs are not reported as healthy idle:**
+  `health_snapshot` mapped terminal run-end statuses (`stalled`,
+  `cost_stopped`) to idle/ready when no task was active, so the summary and
+  TUI showed the real status next to a green health. Those states now degrade
+  (`degraded`, not ready, `terminal_run_status`) unless an active task wins
+  (`running`) or STOP wins (`stopped`); a cleanly `completed` run remains
+  idle/ready.
 
 ### Tests
 
