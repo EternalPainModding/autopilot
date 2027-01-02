@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import time
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -171,6 +172,26 @@ def _verify_budget_seconds(task: Task, defaults: Any | None) -> float:
     if not math.isfinite(budget) or budget <= 0:
         return DEFAULT_VERIFY_TIMEOUT_SECONDS
     return budget
+
+
+_ENDLESS_ROUND_ID_RE = re.compile(r"^endless-\d+$")
+
+
+def _preserved_endless_round_ids(tasks: Any) -> set[str]:
+    """IDs of completed endless rounds that should survive a supervisor restart."""
+    preserved: set[str] = set()
+    if not isinstance(tasks, list):
+        return preserved
+    for row in tasks:
+        if not isinstance(row, dict):
+            continue
+        task_id = str(row.get("id") or "")
+        if (
+            _ENDLESS_ROUND_ID_RE.fullmatch(task_id)
+            and row.get("state") == TaskState.DONE.value
+        ):
+            preserved.add(task_id)
+    return preserved
 
 
 class Supervisor:
@@ -1224,6 +1245,43 @@ class Supervisor:
         return "failed"
 
     # -- endless phase ---------------------------------------------------
+    def _resume_endless_round(self) -> int:
+        """Return the round number a restarted endless phase should continue with.
+
+        Round IDs are derived from the round number, so a restarted phase must
+        continue past completed rounds instead of resetting to 1 and redoing
+        finished work (and appending duplicate memory/ledger entries). A round
+        is complete once its last attempt has written an ``endless_memory``
+        entry; the highest started round without one was still in flight when
+        the previous leader exited and is re-run under the same ID.
+        """
+        starts: dict[int, int] = {}
+        memories: dict[int, int] = {}
+        sequence = 0
+        for event in self.ledger.read_all():
+            sequence += 1
+            kind = event.get("kind")
+            if kind not in {"endless_round_start", "endless_memory"}:
+                continue
+            try:
+                round_number = int(event.get("round"))
+            except (TypeError, ValueError):
+                continue
+            bucket = starts if kind == "endless_round_start" else memories
+            bucket[round_number] = sequence
+        if not starts:
+            return 1
+        last = max(starts)
+        if last < 1:
+            return 1
+        # The last entry for the round decides its state: a memory write after
+        # the latest start means that attempt settled. A start after the last
+        # memory (round killed mid-attempt) is re-run; retries log a start and
+        # a memory per attempt, so every settled attempt still ends in memory.
+        if memories.get(last, -1) > starts.get(last, -1):
+            return last + 1
+        return last
+
     def _run_endless_phase(
         self, *, max_rounds_budget: int | None = None
     ) -> dict[str, Any]:
@@ -1317,7 +1375,7 @@ class Supervisor:
         consecutive_failures = 0
         total_failures = 0
         rounds = 0
-        round_number = 1
+        round_number = self._resume_endless_round()
         end_reason: str | None = None
         spec = None
         retry_task: Task | None = None
@@ -1751,7 +1809,15 @@ class Supervisor:
                 )
             if loaded:
                 self._state_meta = loaded
-                self.queue.restore_state(loaded.get("tasks", []))
+                endless = getattr(self.registry, "endless", None)
+                preserve = (
+                    _preserved_endless_round_ids(loaded.get("tasks", []))
+                    if endless is not None and getattr(endless, "enabled", False)
+                    else set()
+                )
+                self.queue.restore_state(
+                    loaded.get("tasks", []), preserve_ids=preserve
+                )
 
         if self._stop_signal():
             return self._finish_stopped()

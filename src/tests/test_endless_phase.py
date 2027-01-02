@@ -377,6 +377,134 @@ class EndlessPhaseTests(unittest.TestCase):
             self.assertEqual(state["status"], "completed")
             self.assertEqual(state["endless_phase"]["rounds"], 3)
 
+    def test_restart_after_completed_rounds_continues_next_round(self):
+        # Regression: restarting an endless supervisor reset the round number
+        # to 1, redid completed rounds, dropped their rows from state.json,
+        # and duplicated memory/ledger entries. Continue after the highest
+        # completed round instead.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            state_dir = root / "state"
+
+            def behavior(task, workspace):
+                return True
+
+            _sup1, _report1, _queue1, _store1, _ledger1, records1, _reg1 = (
+                _run_endless(
+                    root,
+                    repos=[str(repo)],
+                    behavior=behavior,
+                    max_consecutive_failures=5,
+                    max_rounds=2,
+                    state_dir=state_dir,
+                )
+            )
+            self.assertEqual(
+                [task.id for task in records1],
+                ["endless-0001", "endless-0002"],
+            )
+            _sup2, report2, queue2, store2, ledger2, records2, _reg2 = (
+                _run_endless(
+                    root,
+                    repos=[str(repo)],
+                    behavior=behavior,
+                    max_consecutive_failures=5,
+                    max_rounds=1,
+                    state_dir=state_dir,
+                )
+            )
+            self.assertEqual([task.id for task in records2], ["endless-0003"])
+            self.assertEqual(report2.outcome, RunOutcome.COMPLETED)
+            # Completed round rows survive in the restored queue/state.
+            self.assertEqual(
+                [
+                    task.id
+                    for task in queue2.tasks()
+                    if task.id.startswith("endless-")
+                ],
+                ["endless-0001", "endless-0002", "endless-0003"],
+            )
+            self.assertTrue(
+                all(task.state is TaskState.DONE for task in queue2.tasks())
+            )
+            memory = (store2.state_dir / "endless-memory.md").read_text(
+                encoding="utf-8"
+            )
+            rounds = [
+                int(line.split("Round ", 1)[1].split(" ", 1)[0])
+                for line in memory.splitlines()
+                if line.startswith("## ") and "Round " in line
+            ]
+            self.assertEqual(rounds, [1, 2, 3])
+            starts = [
+                event["round"]
+                for event in ledger2.read_all()
+                if event["kind"] == "endless_round_start"
+            ]
+            self.assertEqual(starts, [1, 2, 3])
+
+    def test_restart_redoes_round_that_was_in_flight(self):
+        # A round whose start was written but whose completion was not (the
+        # leader was killed mid-round) must be re-run, not skipped; once it
+        # settles, a later restart continues past it.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            state_dir = root / "state"
+
+            def behavior(task, workspace):
+                return True
+
+            _sup1, _report1, _queue1, _store1, ledger1, _records1, _reg1 = (
+                _run_endless(
+                    root,
+                    repos=[str(repo)],
+                    behavior=behavior,
+                    max_consecutive_failures=5,
+                    max_rounds=1,
+                    state_dir=state_dir,
+                )
+            )
+            # Simulate a SIGKILL after round 2 started but before its memory
+            # entry (i.e. before the round could be considered complete).
+            ledger1.append(
+                "endless_round_start",
+                task_id="endless-0002",
+                round=2,
+                theme="interrupted",
+                repo=str(repo),
+                branch="experimental",
+                model="provider-a/model-a",
+            )
+            _sup2, _report2, _queue2, _store2, ledger2, records2, _reg2 = (
+                _run_endless(
+                    root,
+                    repos=[str(repo)],
+                    behavior=behavior,
+                    max_consecutive_failures=5,
+                    max_rounds=3,
+                    state_dir=state_dir,
+                )
+            )
+            self.assertEqual(
+                [task.id for task in records2],
+                ["endless-0002", "endless-0003", "endless-0004"],
+            )
+            _sup3, _report3, _queue3, _store3, _ledger3, records3, _reg3 = (
+                _run_endless(
+                    root,
+                    repos=[str(repo)],
+                    behavior=behavior,
+                    max_consecutive_failures=5,
+                    max_rounds=1,
+                    state_dir=state_dir,
+                )
+            )
+            self.assertEqual([task.id for task in records3], ["endless-0005"])
+
     def test_max_consecutive_failures_ends_phase_without_reset(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

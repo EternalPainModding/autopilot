@@ -132,8 +132,20 @@ class Queue:
             raise PolicyError(str(exc)) from exc
         return cls(registry.tasks, ledger=ledger, stop_after=registry.stop_after)
 
-    def restore_state(self, entries: Any) -> None:
-        """Apply sanitized persisted task states without replaying transitions."""
+    def restore_state(
+        self,
+        entries: Any,
+        *,
+        preserve_ids: Iterable[str] = (),
+    ) -> None:
+        """Apply sanitized persisted task states without replaying transitions.
+
+        Entries whose IDs are not part of the static registry are normally
+        ignored (they belong to another config or to an ephemeral endless
+        round). Endless round IDs are owned by the endless phase and are
+        passed in ``preserve_ids`` so completed rounds survive a supervisor
+        restart instead of being silently dropped from the queue/state.
+        """
         if isinstance(entries, dict):
             raw_entries = []
             for task_id, value in entries.items():
@@ -145,13 +157,22 @@ class Queue:
             raw_entries = entries
         else:
             return
+        preserve = set(preserve_ids)
         for entry in raw_entries:
             if not isinstance(entry, dict):
                 continue
             task_id = str(entry.get("id") or "")
             task = self._tasks.get(task_id)
             if task is None:
-                continue
+                if task_id not in preserve:
+                    # Unknown IDs from another registry/config are not tasks
+                    # this process owns; dropping them keeps restore narrow.
+                    continue
+                # Endless rounds are dynamically created and absent from the
+                # static registry; rebuild the owning Task so their history
+                # (including completed rounds) is restored.
+                task = _coerce_task(entry, {})
+                self.add_task(task)
             raw_state = entry.get("state")
             if raw_state is None or raw_state == "":
                 raw_state = entry.get("status")
