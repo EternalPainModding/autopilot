@@ -1389,7 +1389,6 @@ class DocsAndHygieneTests(unittest.TestCase):
             "OpenCode",
             "Aider",
             "OpenHands",
-            "docs/media/demo-loop.gif",
             "Limitations",
             "Exit codes",
             "STOP is cooperative",
@@ -1412,7 +1411,6 @@ class DocsAndHygieneTests(unittest.TestCase):
             "OpenCode",
             "Aider",
             "OpenHands",
-            "docs/media/demo-loop.gif",
             "Grenzen",
             "Exit-Codes",
             "STOP ist kooperativ",
@@ -1430,7 +1428,7 @@ class DocsAndHygieneTests(unittest.TestCase):
             with self.subTest(readme="de", needle=needle):
                 self.assertIn(needle, de)
 
-    def test_unreferenced_media_removed_and_demo_gif_present(self):
+    def test_unreferenced_media_removed_and_demo_gif_removed(self):
         media = REPO_ROOT / "docs" / "media"
         for removed in (
             "quickstart-supervision.png",
@@ -1440,12 +1438,11 @@ class DocsAndHygieneTests(unittest.TestCase):
             "tui-ledger.png",
             "tui-providers.png",
             "tui-status.png",
+            "demo-loop.gif",
         ):
             self.assertFalse((media / removed).exists(), removed)
-        demo = media / "demo-loop.gif"
-        self.assertTrue(demo.is_file())
-        self.assertGreater(demo.stat().st_size, 10000)
-        self.assertTrue((media / "banner.png").is_file())
+        for present in ("banner.png", "demo-queue.png", "demo-ledger.png"):
+            self.assertTrue((media / present).is_file(), present)
 
     def test_product_plan_and_agents_truth(self):
         plan = (REPO_ROOT / "docs" / "PRODUCT_PLAN.md").read_text(encoding="utf-8")

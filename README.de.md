@@ -37,17 +37,13 @@ Stop-Knopf bleiben bei dir. Kein Cloud-Konto, keine gehostete Control Plane,
 keine Telemetrie; Secrets bleiben in der Umgebung und werden nie in Config,
 State oder Logs geschrieben.
 
-
 <p align="center">
-  <img src="docs/media/demo-loop.gif" alt="Autopilot-Demo: Task 1 besteht Verify und wird committet; Task 2 scheitert am Verify-Gate und wird nicht committet" width="820">
+  <img src="docs/media/demo-queue.png" alt="Autopilot-TUI, Batch/Queue-Ansicht: Task t1 erledigt und verifiziert, t2 läuft, t3 wartet, t4 durch fehlgeschlagenes Verify blockiert" width="820">
 </p>
 <p align="center">
-  <sub>Aufgezeichnet aus einem echten Lauf: Task 1 besteht Verify und wird
-  committet; Task 2 scheitert am Verify-Gate und wird nicht committet (Lauf
-  endet mit Exit 1).</sub>
+  <sub>Die schreibgeschützte Operator-Ansicht: ein verifizierter Task wird committet, ein fehlgeschlagenes Verify blockiert ihn.
+  Das [Live-Ledger](docs/media/demo-ledger.png) hält jeden Schritt fest.</sub>
 </p>
-
-
 ## Für wen das ist — und für wen nicht
 
 **Für wen**

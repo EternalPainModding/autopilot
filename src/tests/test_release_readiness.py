@@ -83,7 +83,6 @@ class ProductDocsTests(unittest.TestCase):
             "Who this is for",
             "Aider",
             "OpenHands",
-            "demo-loop.gif",
             "Limitations",
             "STOP is cooperative",
             "https://github.com/EternalPainModding/autopilot.git",

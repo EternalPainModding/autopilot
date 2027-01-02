@@ -33,14 +33,19 @@ Bring your own key (BYOK).
 ## See it work
 
 <p align="center">
-  <img src="media/demo-loop.gif" alt="Autopilot demo: task 1 passes verification and commits; task 2 fails the verify gate and is not committed" width="820">
+  <img src="media/demo-queue.png" alt="Autopilot TUI, Batch/Queue view: task t1 done and verified, t2 running, t3 pending, t4 blocked by a failed verify" width="820">
 </p>
 <p align="center">
-  <sub>From a real run, three steps: <b>1</b> hand it a repository and a task list &middot;
-  <b>2</b> the agent works through the tasks, verifying each one &middot;
-  <b>3</b> verified work lands as a commit — work that fails verification is never committed.</sub>
+  <sub>The read-only operator view: every task with state, model, verify result, cost and runtime —
+  verified work is committed, a failed verify blocks the task instead.</sub>
 </p>
 
+<p align="center">
+  <img src="media/demo-ledger.png" alt="Autopilot TUI, Live Ledger view: start, verify_result, completed and push events for a task" width="820">
+</p>
+<p align="center">
+  <sub>The live ledger: start, verify, completed, push — every step of a round, auditable.</sub>
+</p>
 
 ## Start here
 

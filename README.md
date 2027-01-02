@@ -36,16 +36,13 @@ state file and append-only ledger.
 yours. No cloud account, no hosted control plane, no telemetry; secrets live in
 the environment and are never written to config, state, or logs.
 
-
 <p align="center">
-  <img src="docs/media/demo-loop.gif" alt="Autopilot demo: task 1 passes verification and commits; task 2 fails the verify gate and is not committed" width="820">
+  <img src="docs/media/demo-queue.png" alt="Autopilot TUI, Batch/Queue view: task t1 done and verified, t2 running, t3 pending, t4 blocked by a failed verify" width="820">
 </p>
 <p align="center">
-  <sub>Recorded from a real run: task 1 passes verification and is committed;
-  task 2 fails the verify gate and is not committed (run exits 1).</sub>
+  <sub>The read-only operator view: a verified task is committed, a failed verify blocks the task.
+  The [live ledger](docs/media/demo-ledger.png) records every step.</sub>
 </p>
-
-
 ## Who this is for — and who it is not for
 
 **Who this is for**
