@@ -970,7 +970,19 @@ class SupervisorCommitTests(unittest.TestCase):
             ]
             self.assertEqual(push_skipped[0]["reason"], "push_not_enabled")
 
-    def test_missing_required_commit_leaves_task_verified_not_failed(self):
+    @staticmethod
+    def _noop_harness(task, workspace):
+        return HarnessResult(
+            completed=True,
+            exit_code=0,
+            summary="fake completed",
+            changed_files=[],
+        )
+
+    def test_missing_required_commit_blocks_when_retry_budget_exhausted(self):
+        # Regression: a missing required commit left the task VERIFIED, a
+        # non-terminal state that is neither claimable nor requeued on a
+        # restart and invisible to the default retry control.
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             repo = self._git_repo(tmp_path)
@@ -984,15 +996,157 @@ class SupervisorCommitTests(unittest.TestCase):
                         commit_required=True,
                     )
                 ],
+                harness_factory=lambda task: FakeHarness(self._noop_harness),
             )
             report = supervisor.run()
             self.assertEqual(report.outcome, RunOutcome.PARTIAL_FAILURE)
-            self.assertEqual(queue.get("t1").state, TaskState.VERIFIED)
+            task = queue.get("t1")
+            self.assertEqual(task.state, TaskState.BLOCKED)
+            self.assertEqual(task.last_error, "retries_exhausted")
+            self.assertEqual(task.attempts, 1)
             kinds = _ledger_kinds(ledger)
-            self.assertIn("missing_commit", kinds)
+            self.assertEqual(kinds.count("missing_commit"), 1)
             self.assertNotIn("completed", kinds)
             state = json.loads(store.state_path.read_text(encoding="utf-8"))
-            self.assertEqual(state["tasks"][0]["state"], "verified")
+            self.assertEqual(state["tasks"][0]["state"], "blocked")
+
+    def test_missing_required_commit_retries_then_blocks_at_budget(self):
+        # With budget left the missing commit must retry like any other
+        # failed attempt; the second attempt then exhausts the budget and
+        # blocks instead of parking the task in VERIFIED forever.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = self._git_repo(tmp_path)
+            supervisor, queue, store, ledger = _make_env(
+                tmp_path,
+                [
+                    Task(
+                        id="t1",
+                        model="provider-a/model-a",
+                        repo=str(repo),
+                        commit_required=True,
+                        retries=1,
+                    )
+                ],
+                harness_factory=lambda task: FakeHarness(self._noop_harness),
+            )
+            report = supervisor.run()
+            self.assertEqual(report.outcome, RunOutcome.PARTIAL_FAILURE)
+            task = queue.get("t1")
+            self.assertEqual(task.state, TaskState.BLOCKED)
+            self.assertEqual(task.last_error, "retries_exhausted")
+            self.assertEqual(task.attempts, 2)
+            kinds = _ledger_kinds(ledger)
+            self.assertEqual(kinds.count("missing_commit"), 2)
+            self.assertEqual(kinds.count("retry"), 1)
+            self.assertNotIn("completed", kinds)
+            state = json.loads(store.state_path.read_text(encoding="utf-8"))
+            self.assertEqual(state["tasks"][0]["state"], "blocked")
+
+    def test_missing_required_commit_retry_can_succeed_and_complete(self):
+        # The retry route must not just burn attempts: when the next attempt
+        # produces the missing commit, the task completes and the run reports
+        # success rather than sticking at the earlier failed attempt.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = self._git_repo(tmp_path)
+            attempts = {"count": 0}
+
+            def flaky_harness(task, workspace):
+                attempts["count"] += 1
+                if attempts["count"] > 1:
+                    (workspace / "change.txt").write_text("change\n")
+                return HarnessResult(
+                    completed=True,
+                    exit_code=0,
+                    summary="fake completed",
+                    changed_files=["change.txt"] if attempts["count"] > 1 else [],
+                )
+
+            supervisor, queue, store, ledger = _make_env(
+                tmp_path,
+                [
+                    Task(
+                        id="t1",
+                        model="provider-a/model-a",
+                        repo=str(repo),
+                        commit_required=True,
+                        retries=1,
+                    )
+                ],
+                harness_factory=lambda task: FakeHarness(flaky_harness),
+            )
+            report = supervisor.run()
+            self.assertEqual(report.outcome, RunOutcome.COMPLETED)
+            task = queue.get("t1")
+            self.assertEqual(task.state, TaskState.DONE)
+            self.assertEqual(task.attempts, 2)
+            kinds = _ledger_kinds(ledger)
+            self.assertEqual(kinds.count("missing_commit"), 1)
+            self.assertEqual(kinds.count("commit"), 1)
+            self.assertEqual(kinds.count("completed"), 1)
+            subject = subprocess.run(
+                ["git", "log", "-1", "--pretty=%s"],
+                cwd=repo,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            self.assertIn("autopilot: t1", subject)
+
+    def test_restart_does_not_retry_missing_commit_after_budget_exhausted(self):
+        # Regression: restarting with a VERIFIED task neither retried nor
+        # recovered it. An exhausted task must stay blocked across restarts,
+        # and a restart must not spend another attempt or commit leftover
+        # work as if the task were ready.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = self._git_repo(tmp_path)
+            tasks = [
+                Task(
+                    id="t1",
+                    model="provider-a/model-a",
+                    repo=str(repo),
+                    commit_required=True,
+                )
+            ]
+            supervisor, queue, store, ledger = _make_env(
+                tmp_path,
+                tasks,
+                harness_factory=lambda task: FakeHarness(self._noop_harness),
+            )
+            first = supervisor.run()
+            self.assertEqual(first.outcome, RunOutcome.PARTIAL_FAILURE)
+            self.assertEqual(queue.get("t1").state, TaskState.BLOCKED)
+            self.assertEqual(queue.get("t1").attempts, 1)
+
+            def committing_harness(task, workspace):
+                (workspace / "change.txt").write_text("change\n")
+                return HarnessResult(
+                    completed=True,
+                    exit_code=0,
+                    summary="fake completed",
+                    changed_files=["change.txt"],
+                )
+
+            _supervisor2, second_queue, _store2, _ledger2 = _make_env(
+                tmp_path,
+                tasks,
+                harness_factory=lambda task: FakeHarness(committing_harness),
+            )
+            second = _supervisor2.run()
+            self.assertEqual(second.outcome, RunOutcome.PARTIAL_FAILURE)
+            self.assertEqual(second_queue.get("t1").state, TaskState.BLOCKED)
+            self.assertEqual(second_queue.get("t1").attempts, 1)
+            subject = subprocess.run(
+                ["git", "log", "-1", "--pretty=%s"],
+                cwd=repo,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            self.assertNotIn("autopilot: t1", subject)
+            self.assertFalse((repo / "change.txt").exists())
 
 
 class _CrashAfterStopAfterReached(Supervisor):

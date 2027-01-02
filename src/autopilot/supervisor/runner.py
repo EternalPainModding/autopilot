@@ -1172,7 +1172,24 @@ class Supervisor:
                     ),
                 )
             except MissingCommitError:
-                # Queue records missing_commit and leaves the task VERIFIED.
+                # A missing required commit is a failed attempt, not a
+                # terminal VERIFIED state. Route it through the normal
+                # failure path so the retry budget applies: the task is
+                # retried when attempts remain and blocked with
+                # retries_exhausted when they do not. Leaving it VERIFIED
+                # would make it invisible to queue-ready, to the retry
+                # control, and to stale-lease recovery, so a restart would
+                # never settle or retry it.
+                failed = self.queue.fail(task.id, "missing_commit", retry=True)
+                if failed.state is TaskState.READY:
+                    # A budget-backed retry; keep the retry observable in the
+                    # ledger the same way verification failures report it.
+                    self._ledger(
+                        "retry",
+                        task_id=task.id,
+                        attempt=failed.attempts + 1,
+                        reason="missing_commit",
+                    )
                 self._progress(
                     task.id,
                     "failed",
@@ -1934,7 +1951,12 @@ class Supervisor:
                     stop_reason=reason,
                     boundary_reached=boundary_reached,
                 )
-            if result in {"failed", "blocked", "missing_commit", "push_failed"}:
+            # Push failures happen after the commit and leave the task DONE, so
+            # they must stay run-level failures. Task failures/retries are
+            # judged from the persisted final states instead: a task that
+            # failed an attempt and recovered within budget must not keep the
+            # whole run partial.
+            if result == "push_failed":
                 had_failure = True
             self._save(status="running", current_task=None, running=False)
 
@@ -1982,12 +2004,20 @@ class Supervisor:
         all_done = all(
             task.state is TaskState.DONE for task in self.queue.tasks()
         )
-        if any_failure:
+        if all_done and not had_failure:
+            # A task may have failed an attempt and recovered within its
+            # retry budget: the persisted DONE state is the final outcome,
+            # not the earlier failure (which made the run sticky partial).
+            outcome = RunOutcome.COMPLETED
+            final_status = (
+                "stopped_after_boundary" if boundary_reached else "completed"
+            )
+        elif any_failure:
             outcome = RunOutcome.PARTIAL_FAILURE
             final_status = (
                 "stopped_after_boundary" if boundary_reached else "partial_failure"
             )
-        elif all_done or boundary_reached or not self.queue.tasks():
+        elif boundary_reached or not self.queue.tasks():
             outcome = RunOutcome.COMPLETED
             final_status = (
                 "stopped_after_boundary" if boundary_reached else "completed"
