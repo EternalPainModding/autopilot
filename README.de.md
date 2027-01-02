@@ -237,9 +237,6 @@ tail -f "$AUTOPILOT_HOME/ledger.jsonl"
 
 Danach die Terminal-Bedienansicht (TUI) öffnen:
 
-<p align="center">
-  <img src="docs/media/quickstart-tui.png" alt="Schreibgeschützte Autopilot-Terminal-Ansicht" width="820">
-</p>
 
 ```bash
 .venv/bin/autopilot tui --state-dir "$AUTOPILOT_HOME"

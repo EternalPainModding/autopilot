@@ -226,9 +226,6 @@ tail -f "$AUTOPILOT_HOME/ledger.jsonl"
 
 Then open the terminal operator view (TUI):
 
-<p align="center">
-  <img src="docs/media/quickstart-tui.png" alt="Autopilot read-only terminal operator view" width="820">
-</p>
 
 ```bash
 .venv/bin/autopilot tui --state-dir "$AUTOPILOT_HOME"

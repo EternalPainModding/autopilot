@@ -12,10 +12,14 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
 ### Changed (docs / media)
 
 - **One consistent demo set replaces the demo GIF:** the page, both READMEs,
-  and the TUI operator-view diagram now show the same four-task demo state
-  (`demo-queue.png`, `demo-ledger.png`, rebuilt `quickstart-tui.png`); the old
-  `tui-queue.png` mock (placeholder model names, stale runtimes) and the
-  `demo-loop.gif` are gone.
+  and the TUI operator-view diagrams now show the same four-task demo state
+  (`demo-queue.png`, `demo-ledger.png`, rebuilt `quickstart-install.png`);
+  the old `tui-queue.png` mock (placeholder model names, stale runtimes),
+  `quickstart-tui.png` and `demo-loop.gif` are gone.
+- **GitHub Page rebuilt around the same visual language:** annotated TUI
+  diagrams (Batch/Queue, Live Ledger), an install walkthrough and a
+  `flow.png` task-flow diagram (tasks.yaml → claim → agent → verify gate →
+  commit; failed verify blocks) replace the text-only landing page.
 
 ### Fixed
 
