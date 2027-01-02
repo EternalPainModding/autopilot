@@ -39,7 +39,46 @@ from autopilot.tui import (
     status_color,
     status_explanation,
 )
-from autopilot.tui.views import EMPTY_DETAIL_TEXT
+from autopilot.tui import (
+    ASCII_BANNER,
+    ASCII_BANNER_MARKUP,
+    BANNER,
+    BANNER_MARKUP,
+    KEYMAP,
+    PALETTE,
+    VIEW_LABELS,
+    VIEW_ORDER,
+    View,
+    empty_state,
+    event_color,
+    failure_summary,
+    footer_hints,
+    load_projection,
+    render_detail,
+    render_header,
+    render_screen,
+    render_view,
+    state_color,
+    status_color,
+    status_explanation,
+)
+from autopilot.tui.views import (
+    EMPTY_DETAIL_TEXT,
+    _display_width,
+    _table_lines,
+    _truncate,
+    _wrap_line,
+    _wrap_tokens,
+    control_availability,
+)
+
+
+def _seed_dense_with_long_title(state_dir: Path) -> None:
+    _seed_dense(state_dir)
+    state_path = state_dir / "state.json"
+    payload = json.loads(state_path.read_text(encoding="utf-8"))
+    payload["tasks"][1]["title"] = "Long " + "work " * 24
+    state_path.write_text(json.dumps(payload), encoding="utf-8")
 
 HAS_TEXTUAL = importlib.util.find_spec("textual") is not None
 
@@ -166,6 +205,32 @@ class TuiUxR15ConsistencyTests(unittest.TestCase):
                         self.assertIn(VIEW_LABELS[label], footer)
             cost = render_view(View.COST, projection, width=120)
             self.assertIn("per-task cost\n\n", cost)
+
+    def test_render_screen_keeps_status_and_footer_on_short_terminal(self):
+        # Regression: the final height clip tail-cut the composed lines, so a
+        # 3-row terminal dropped the footer (and even the selected body row).
+        # Header/status/footer chrome must survive; body rows are the flex.
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            _seed_dense(state_dir)
+            projection = load_projection(state_dir, env={})
+            footer = KEYMAP.footer_hints(
+                View.QUEUE,
+                available=control_availability(View.QUEUE, projection),
+                width=100,
+            )
+            for height in range(1, 5):
+                with self.subTest(height=height):
+                    screen = render_screen(View.QUEUE, projection, width=100, height=height)
+                    lines = screen.splitlines()
+                    # The final clip must not tail-cut chrome away; body rows
+                    # are the flexible part and disappear first.
+                    self.assertEqual(len(lines), height)
+                    self.assertIn("-- ready --", lines)
+                    if height >= 2:
+                        self.assertIn(footer, lines)
+                    if height <= 3:
+                        self.assertNotIn("> t1", screen)
 
     def test_semantic_colors_are_consistent(self):
         self.assertEqual(state_color("done"), PALETTE["success"])
@@ -559,6 +624,105 @@ class TuiUxR15TextualAppTests(unittest.TestCase):
                     self.assertTrue(snapshot.startswith("AUTOPILOT"))
 
             asyncio.run(scenario())
+
+    def test_snapshot_text_uses_body_and_footer_widths(self):
+        # NOTES.md claims snapped text matches the responsive widget layout;
+        # the live body/footer are narrower than the header, so a snapshot
+        # built with only the header width must differ and the live-layout
+        # snapshot must equal it.
+        from autopilot.tui import build_app
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            _seed_dense_with_long_title(state_dir)
+
+            async def scenario():
+                app = build_app(state_dir, refresh_s=0)
+                async with app.run_test(size=(100, 60)) as pilot:
+                    await pilot.pause()
+                    header_width = app._header_width()
+                    body_width = app._body_width()
+                    footer_width = app._footer_width()
+                    self.assertEqual((header_width, body_width, footer_width), (92, 90, 92))
+                    self.assertNotEqual(
+                        render_view(
+                            app.current_view,
+                            app.projection,
+                            selection=app.selection,
+                            width=body_width,
+                        ),
+                        render_view(
+                            app.current_view,
+                            app.projection,
+                            selection=app.selection,
+                            width=header_width,
+                        ),
+                    )
+                    snapshot = app.snapshot_text()
+                    expected = render_screen(
+                        app.current_view,
+                        app.projection,
+                        status_message=app.status.current(),
+                        help_open=app.help_open,
+                        selection=app.selection,
+                        detail_open=app.detail_open,
+                        ledger_scroll=app._ledger_scroll,
+                        width=header_width,
+                        body_width=body_width,
+                        footer_width=footer_width,
+                        height=app._terminal_height() or None,
+                    )
+                    self.assertEqual(snapshot, expected)
+
+            asyncio.run(scenario())
+
+
+class TestDisplayWidthRendering(unittest.TestCase):
+    def test_display_width_counts_cells_for_wide_emoji_combining(self):
+        cases = {
+            "한": 2,
+            "漢字": 4,
+            "🚀🚀": 4,
+            "👩🏽\u200d🚀": 2,
+            "🇺🇸": 2,
+            "1\ufe0f\u20e3": 2,
+            "❤\ufe0f": 2,
+            "❤": 1,
+            "e\u0301": 1,
+            "…": 1,
+        }
+        for text, expected in cases.items():
+            self.assertEqual(_display_width(text), expected, repr(text))
+
+    def test_truncate_and_wrap_never_exceed_display_width(self):
+        samples = ["한두세한", "🚀🚀🚀", "abcdefgh", "a👩🏽\u200d🚀bc", "1\ufe0f\u20e3x"]
+        for sample in samples:
+            for width in range(1, 12):
+                clipped = _truncate(sample, width)
+                self.assertLessEqual(_display_width(clipped), width, repr(sample))
+                allowed = width if width >= 2 else 2
+                # A single glyph wider than one cell cannot fit in a 1-cell
+                # line; every wider width must wrap exactly.
+                for line in _wrap_line(sample, width):
+                    self.assertLessEqual(_display_width(line), allowed, repr(sample))
+
+        self.assertEqual(_truncate("🚀🚀🚀", 5), "🚀🚀…")
+        self.assertEqual(_truncate("한두세한", 4), "한…")
+        self.assertEqual(_wrap_tokens(["한한한"], 4), ["한한", "한"])
+        self.assertEqual(_wrap_tokens(["a", "한", "bc"], 4), ["a", "한", "bc"])
+
+    def test_table_columns_align_wide_cells(self):
+        lines = _table_lines(
+            ["a", "b"], [["한", "abc"], ["y", "漢字"]], max_width=40
+        )
+        # Widths are display cells: col0=2, col1=4.  The rule must use two
+        # and four wide glyphs respectively (code-point math would use 1/2).
+        self.assertEqual(lines[1], "  " + "─" * 2 + "  " + "─" * 4)
+        self.assertEqual(lines[2], "  한  abc")
+        self.assertEqual(lines[3], "  y   漢字")
+        for line in lines:
+            self.assertLessEqual(_display_width(line), 40)
+        self.assertEqual(_display_width(lines[1]), 10)
 
 
 if __name__ == "__main__":

@@ -969,17 +969,237 @@ def load_projection(
     )
 
 
+import unicodedata
+from typing import Any
+
+_ZWJ = "\u200d"
+_VS16 = "\ufe0f"
+_KEYCAP = "\u20e3"
+_KEYCAP_BASES = frozenset("0123456789#*")
+_EMOJI_MODIFIER_RANGE = (0x1F3FB, 0x1F3FF)
+_RI_RANGE = (0x1F1E6, 0x1F200)
+# Emoji-capable rune ranges (including text-default Presentation forms that
+# only widen when followed by VS16 or a ZWJ sequence).
+_EMOJI_RANGES = (
+    (0x00A9, 0x00AE),
+    (0x203C, 0x203D),
+    (0x2049, 0x2049),
+    (0x2122, 0x2122),
+    (0x2139, 0x2139),
+    (0x2600, 0x27BF),
+    (0x2B00, 0x2BFF),
+    (0x1F000, 0x1FAFF),
+)
+
+
+def _east_asian_width(char: str) -> str:
+    return unicodedata.east_asian_width(char)
+
+
+def _in_emojis_ranges(codepoint: int) -> bool:
+    return any(
+        low <= codepoint <= high for low, high in _EMOJI_RANGES
+    )
+
+
+def _is_emoji_modifier(char: str) -> bool:
+    return _EMOJI_MODIFIER_RANGE[0] <= ord(char) <= _EMOJI_MODIFIER_RANGE[1]
+
+
+def _is_regional_indicator(char: str) -> bool:
+    return _RI_RANGE[0] <= ord(char) <= _RI_RANGE[1]
+
+
+def _is_text_presentation_emoji(char: str) -> bool:
+    """Emoji-capable code points that default to single-width text glyphs."""
+    codepoint = ord(char)
+    return (
+        unicodedata.category(char) == "So"
+        and _in_emojis_ranges(codepoint)
+        and not (_east_asian_width(char) in ("W", "F"))
+    )
+
+
+def _is_emoji_base(char: str) -> bool:
+    return _in_emojis_ranges(ord(char))
+
+
+def _is_emoji_sequence_char(char: str) -> bool:
+    return _is_emoji_base(char) or _is_regional_indicator(char)
+
+
+def _iter_clusters(text: str):
+    """Yield grapheme-ish clusters (base + marks/VS16/modifiers/joiners).
+
+    Truncation must not split half of a double-width emoji or keycap sequence,
+    so clipping works on cluster boundaries using ``_display_width``.
+    """
+    index = 0
+    length = len(text)
+    while index < length:
+        start = index
+        index += 1
+        while index < length:
+            char = text[index]
+            category = unicodedata.category(char)
+            if category in ("Mn", "Me", "Cf"):
+                if (
+                    char == _ZWJ
+                    and index + 1 < length
+                    and (
+                        _is_emoji_base(text[index + 1])
+                        or _is_regional_indicator(text[index + 1])
+                    )
+                ):
+                    index += 2
+                    continue
+                index += 1
+                continue
+            if char == _VS16 or _is_emoji_modifier(char):
+                index += 1
+                continue
+            break
+        yield text[start:index]
+
+
+def _prefix_to_width(text: str, limit: int) -> str:
+    """Whole grapheme clusters whose total display width fits ``limit``."""
+    out: list[str] = []
+    used = 0
+    for cluster in _iter_clusters(text):
+        cluster_width = _display_width(cluster)
+        if used + cluster_width > limit:
+            break
+        out.append(cluster)
+        used += cluster_width
+    return "".join(out)
+
+
+def _clip_to_display_width(text: str, width: int) -> str:
+    return _prefix_to_width(text, width)
+
+
+def _display_width(text: str) -> int:
+    """Return the number of terminal cells ``text`` occupies.
+
+    ``len`` counts code points, which disagrees with real terminals for
+    East Asian wide glyphs (CJK, Hangul, kana), emoji, and zero-width
+    combining sequences.  This small helper keeps headless renderers aligned
+    with Rich/Textual (which measure cells) without adding a dependency.
+    """
+    width = 0
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        category = unicodedata.category(char)
+        if category in ("Mn", "Me", "Cf"):
+            # Combining marks, variation selectors, ZWJ, and other format
+            # characters occupy no cells of their own.
+            index += 1
+            continue
+        # Keycap sequences ("1\ufe0f\u20e3") render as one double-width glyph.
+        if (
+            char in _KEYCAP_BASES
+            and index + 2 < length
+            and text[index + 1] == _VS16
+            and text[index + 2] == _KEYCAP
+        ):
+            width += 2
+            index += 3
+            continue
+        # Regional-indicator pairs render as a single flag glyph.
+        if (
+            _is_regional_indicator(char)
+            and index + 1 < length
+            and _is_regional_indicator(text[index + 1])
+        ):
+            width += 2
+            index += 2
+            continue
+        if _is_emoji_base(char) or _is_text_presentation_emoji(char):
+            # Consume an emoji sequence: optional VS16/skin-tone modifiers and
+            # ZWJ-joined emoji.  The whole sequence is one double-width glyph
+            # (or a single-width text glyph unless VS16/a joiner made it emoji).
+            cursor = index + 1
+            joined = False
+            saw_vs16 = False
+            while cursor < length:
+                nxt = text[cursor]
+                if nxt == _VS16:
+                    saw_vs16 = True
+                    cursor += 1
+                    continue
+                if _is_emoji_modifier(nxt):
+                    cursor += 1
+                    continue
+                if (
+                    nxt == _ZWJ
+                    and cursor + 1 < length
+                    and _is_emoji_sequence_char(text[cursor + 1])
+                ):
+                    joined = True
+                    cursor += 2
+                    continue
+                break
+            wide = (
+                _east_asian_width(char) in ("W", "F")
+                or saw_vs16
+                or joined
+            )
+            width += 2 if wide else 1
+            index = cursor
+            continue
+        width += 2 if _east_asian_width(char) in ("W", "F") else 1
+        index += 1
+    return width
+
+
+def _pad(text: str, width: int, align: str) -> str:
+    """Pad ``text`` to ``width`` *cells* for the given alignment."""
+    padding = width - _display_width(text)
+    if padding <= 0:
+        return text
+    if align == "right":
+        return " " * padding + text
+    if align == "center":
+        left = padding // 2
+        return " " * left + text + " " * (padding - left)
+    return text + " " * padding
+
+
 def _truncate(text: Any, width: int, *, ascii_mode: bool = False) -> str:
     """Clip text to ``width`` cells, marking truncation with an ellipsis."""
     value = str(text)
     if width <= 0:
         return ""
-    if len(value) <= width:
+    if _display_width(value) <= width:
         return value
     marker = "..." if ascii_mode else "…"
-    if width <= len(marker):
-        return value[:width]
-    return value[: width - len(marker)] + marker
+    marker_width = _display_width(marker)
+    if width <= marker_width:
+        # Too narrow for the ellipsis: clip whole cells instead of emitting a
+        # half-width marker.
+        return _clip_to_display_width(value, width)
+    limit = width - marker_width
+    return _prefix_to_width(value, limit) + marker
+
+
+def _split_token(text: str, width: int) -> tuple[str, str]:
+    out: list[str] = []
+    used = 0
+    length = 0
+    for cluster in _iter_clusters(text):
+        cluster_width = _display_width(cluster)
+        if out and used + cluster_width > width:
+            break
+        # Degenerate case: the first cluster is wider than the slot.  Keep it
+        # so splitting always makes progress (a 1-cell slot can't hold a wide
+        # glyph, but we avoid an infinite loop).
+        out.append(cluster)
+        used += cluster_width
+        length += len(cluster)
+    return "".join(out), text[length:]
 
 
 def _wrap_tokens(
@@ -988,23 +1208,26 @@ def _wrap_tokens(
     """Greedy word/token wrap; hard-splits tokens longer than ``width``."""
     if width is None or width <= 0:
         return [sep.join(tokens)]
+    sep_width = _display_width(sep)
     lines: list[str] = []
     current = ""
     for raw in tokens:
         token = str(raw)
         if not token:
             continue
-        while len(token) > width:
+        while _display_width(token) > width:
             if current:
                 lines.append(current)
                 current = ""
-            lines.append(token[:width])
-            token = token[width:]
+            chunk, token = _split_token(token, width)
+            lines.append(chunk)
         if not token:
             continue
         if not current:
             current = token
-        elif len(current) + len(sep) + len(token) <= width:
+        elif (
+            _display_width(current) + sep_width + _display_width(token) <= width
+        ):
             current = current + sep + token
         else:
             lines.append(current)
@@ -1016,7 +1239,7 @@ def _wrap_tokens(
 
 def _wrap_line(line: str, width: int | None) -> list[str]:
     """Wrap a single line without exceeding ``width`` cells."""
-    if width is None or width <= 0 or len(line) <= width:
+    if width is None or width <= 0 or _display_width(line) <= width:
         return [line]
     wrapper_width = max(4, width)
     wrapped = textwrap.wrap(
@@ -1028,7 +1251,17 @@ def _wrap_line(line: str, width: int | None) -> list[str]:
         replace_whitespace=False,
         drop_whitespace=True,
     )
-    return wrapped or [_truncate(line, width)]
+    # textwrap measures code points, so wide glyphs can push a line past the
+    # terminal width; hard-split those residuals by display width.
+    result: list[str] = []
+    for item in wrapped:
+        while _display_width(item) > width:
+            item, rest = _split_token(item, width)
+            result.append(item)
+            item = rest
+        if item:
+            result.append(item)
+    return result or [_truncate(line, width)]
 
 
 def _header_tokens(projection: Projection) -> list[str]:
@@ -1064,7 +1297,10 @@ def render_header(
     lines: list[str] = []
     if projection.banner_enabled:
         banner = ASCII_BANNER if projection.ascii_mode else BANNER
-        banner_width = max((len(line) for line in banner.splitlines()), default=0)
+        banner_width = max(
+            (_display_width(line) for line in banner.splitlines()),
+            default=0,
+        )
         if (
             (width is not None and banner_width > width)
             or (height is not None and height < COMPACT_HEIGHT)
@@ -1122,11 +1358,11 @@ def _table_lines(
     if not rows:
         return []
     cols = len(headers)
-    widths = [len(str(header)) for header in headers]
+    widths = [_display_width(str(header)) for header in headers]
     clean_rows = [[_cell(cell) for cell in row] for row in rows]
     for row in clean_rows:
         for index in range(min(cols, len(row))):
-            widths[index] = max(widths[index], len(row[index]))
+            widths[index] = max(widths[index], _display_width(row[index]))
     aligns = aligns or ["left"] * cols
 
     if max_width is not None and max_width > 0:
@@ -1144,11 +1380,7 @@ def _table_lines(
 
     def fit(value: Any, width: int, align: str) -> str:
         text = _truncate(_cell(value), width, ascii_mode=ellipsis_ascii)
-        if align == "right":
-            return text.rjust(width)
-        if align == "center":
-            return text.center(width)
-        return text.ljust(width)
+        return _pad(text, width, align)
 
     def join_cells(cells: list[str]) -> str:
         if cols <= 1:
@@ -1191,7 +1423,7 @@ def _table_lines(
         lines.append((prefix + join_cells(cells)).rstrip())
     if max_width is not None and max_width > 0:
         lines = [
-            line if len(line) <= max_width else _truncate(line, max_width, ascii_mode=ascii_mode)
+            line if _display_width(line) <= max_width else _truncate(line, max_width, ascii_mode=ascii_mode)
             for line in lines
         ]
     return lines
@@ -1562,7 +1794,7 @@ def _providers_body(
         f"  providers={len(projection.providers)}  ·  "
         f"profiles={len(projection.profiles)}"
     )
-    if width is None or len(summary) <= width:
+    if width is None or _display_width(summary) <= width:
         lines.append(summary)
     else:
         lines.extend(_wrap_line(summary, width))
@@ -1869,6 +2101,9 @@ def render_detail(
     return _ascii_sanitize(result) if projection.ascii_mode else result
 
 
+_UNSET = object()
+
+
 def render_screen(
     view: View,
     projection: Projection,
@@ -1880,14 +2115,27 @@ def render_screen(
     ledger_scroll: int = 0,
     width: int | None = None,
     height: int | None = None,
+    body_width: int | None | object = _UNSET,
+    footer_width: int | None | object = _UNSET,
 ) -> str:
-    """Full-screen text projection (header, body, status line, footer hints)."""
+    """Full-screen text projection (header, body, status line, footer hints).
+
+    ``width`` is the header/status width; ``body_width`` and
+    ``footer_width`` allow the snapshot to match the live app's narrower
+    body/footer geometry (which differ by the widget's horizontal padding).
+    Unset values fall back to ``width`` for callers that only pass one
+    width.
+    """
+    if body_width is _UNSET:
+        body_width = width
+    if footer_width is _UNSET:
+        footer_width = width
     if help_open:
         body_lines = KEYMAP.help_lines(view)
-        if width is not None:
+        if body_width is not None:
             wrapped_help: list[str] = []
             for line in body_lines:
-                wrapped_help.extend(_wrap_line(line, width))
+                wrapped_help.extend(_wrap_line(line, body_width))
             body_lines = wrapped_help
     elif detail_open:
         body_lines = render_detail(
@@ -1895,7 +2143,7 @@ def render_screen(
             projection,
             selection=selection,
             ledger_scroll=ledger_scroll,
-            width=width,
+            width=body_width,
         ).splitlines()
     else:
         body_lines = render_view(
@@ -1903,55 +2151,81 @@ def render_screen(
             projection,
             selection=selection,
             ledger_scroll=ledger_scroll,
-            width=width,
+            width=body_width,
         ).splitlines()
     status_line = f"-- {status_message or 'ready'} --"
-    if width is not None and len(status_line) > width:
+    if width is not None and _display_width(status_line) > width:
         status_line = _truncate(
             status_line, width, ascii_mode=projection.ascii_mode
         )
     available = control_availability(view, projection)
-    footer = KEYMAP.footer_hints(view, available=available, width=width)
+    footer = KEYMAP.footer_hints(
+        view,
+        available=available,
+        width=(
+            footer_width if footer_width is not None else width
+        ),
+    )
     header = render_header(projection, width=width, height=height)
     header_lines = header.splitlines()
-    use_blanks = True
-    if height is not None:
-        # Reserve header, status and footer; blank separators are dropped on
-        # very short terminals so the body still gets at least one row.
-        fixed = len(header_lines) + 4
-        available_rows = height - fixed
-        if available_rows < 1:
-            use_blanks = False
-            fixed = len(header_lines) + 2
-            available_rows = height - fixed
-        if available_rows < 1 and len(header_lines) > 1:
-            # Clip context header lines rather than overflowing the screen.
-            max_header = max(1, height - 3)
-            header_lines = header_lines[:max_header]
-            available_rows = max(1, height - len(header_lines) - 2)
-        available_rows = max(1, available_rows)
-        if len(body_lines) > available_rows:
-            selected_index = next(
-                (
-                    index
-                    for index, line in enumerate(body_lines)
-                    if line.lstrip().startswith("> ")
-                ),
-                0,
-            )
-            start = max(
-                0,
-                min(
-                    selected_index - available_rows // 2,
-                    len(body_lines) - available_rows,
-                ),
-            )
-            body_lines = body_lines[start : start + available_rows]
-    if use_blanks:
-        lines = [*header_lines, "", *body_lines, "", status_line, footer]
+    status_lines = status_line.splitlines()
+    footer_lines = footer.splitlines()
+    if height is None:
+        lines = [*header_lines, "", *body_lines, "", *status_lines, *footer_lines]
     else:
-        lines = [*header_lines, *body_lines, status_line, footer]
-    if height is not None and len(lines) > height:
-        lines = lines[:height]
+        if height < 4:
+            # Ultra-short: status and footer are the operational chrome and
+            # come first; the title line is kept only if room remains.
+            ordered: list[str] = []
+            ordered.extend(status_lines)
+            ordered.extend(footer_lines)
+            if len(ordered) < height and header_lines:
+                ordered.append(header_lines[-1])
+            lines = ordered[:height]
+        else:
+            # Body rows and blank separators are the flexible parts; keep
+            # header/status/footer chrome (never drop it) on short terminals.
+            def _window(rows: list[str], budget: int) -> list[str]:
+                if budget <= 0:
+                    return []
+                if len(rows) <= budget:
+                    return rows
+                selected_index = next(
+                    (
+                        index
+                        for index, line in enumerate(rows)
+                        if line.lstrip().startswith("> ")
+                    ),
+                    0,
+                )
+                start = max(
+                    0,
+                    min(
+                        selected_index - budget // 2,
+                        len(rows) - budget,
+                    ),
+                )
+                return rows[start : start + budget]
+
+            chrome = len(header_lines) + len(status_lines) + len(footer_lines)
+            if chrome > height:
+                header_lines = header_lines[
+                    : max(1, height - len(status_lines) - len(footer_lines))
+                ]
+                chrome = len(header_lines) + len(status_lines) + len(footer_lines)
+            with_blanks_budget = max(0, height - chrome - 2)
+            if with_blanks_budget > 0:
+                body_lines = _window(body_lines, with_blanks_budget)
+                lines = [
+                    *header_lines,
+                    "",
+                    *body_lines,
+                    "",
+                    *status_lines,
+                    *footer_lines,
+                ]
+            else:
+                body_lines = _window(body_lines, max(0, height - chrome))
+                lines = [*header_lines, *body_lines, *status_lines, *footer_lines]
     result = "\n".join(lines)
     return _ascii_sanitize(result) if projection.ascii_mode else result
