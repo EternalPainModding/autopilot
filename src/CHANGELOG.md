@@ -11,6 +11,40 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
 
 ### Fixed
 
+- **Ledger alert backfill re-delivered every historical incident:** repeated
+  `emit_alerts_from_ledger` or a supervisor stop after the dedupe window re-sent
+  old `cost_stop` alerts because pruning used an absolute difference against
+  the replayed event timestamp and there was no permanent alerted-key record.
+  `alerts.py` now keeps a capped `alerted` ring that is consulted before the
+  window ring, prunes both rings one-sided against `now`, and treats replays as
+  duplicates without re-delivery. Covered by
+  `src/tests/test_bughunt_r30.py::test_bughunt_r30_backfill_does_not_redeliver_old_incidents`.
+- **Rebuild could resurrect a stale `last_error`:** after an operator retry
+  with a free-text reason, rebuilding from the ledger left the failure text in
+  `last_error`, so a ready task reported as stalled. The rebuild now mirrors
+  the live retry path by clearing `last_error` on any transition out of
+  failed/blocked/stopped into `ready`, and accepts `retry_blocked` events as
+  requeues.
+- **Task YAML nulls defeated defaults:** `parse_task_entry` merged `None`
+  values directly over defaults, so `verify: null` enabled verification,
+  `retries: null` disabled retries, and `lease_seconds: null` raised
+  `ConfigError`. Task entries now skip nulls (inherit defaults), matching the
+  endless repo-entry semantics, while explicit `0`/`False` still override.
+- **Commit dropped pre-existing staged blobs:** when a task deleted a worktree
+  copy of a path that was already staged before the task but not staged by the
+  task, `git commit --only` committed the deletion and overwrote the staged
+  index entry, dropping the staged blob. Pre-task staged paths are snapshotted;
+  task-produced attribution now excludes such a path while the index still
+  holds it (leaving the conflict to the operator), while intentional
+  task-staged deletions still commit.
+- **Harness output edge cases leaked or altered state:** multi-line private-key
+  blocks were redacted per line (bodies leaked), a later text line could reset
+  the observed cost, deep usage JSON crashed the usage walker, and `-z`
+  porcelain parsing mishandled renames and C-quoted paths. PEM/PGP blocks are
+  now held redacted as one unit, cost is monotonic, usage walks are depth
+  capped, and porcelain is parsed with `-z` rename-new-path-first plus
+  unquoted special paths; added secret patterns for Stripe/Telegram/Slack/
+  `_authToken`/PGP and provider name/mapping-key template masking.
 - **Health no longer publishes an unverified/foreign supervisor PID:** a
   `supervisor.pid` entry with missing or invalid start ticks can name a recycled
   foreign process, so it is never reported as `supervisor.pid` merely because
