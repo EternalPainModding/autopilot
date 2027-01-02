@@ -11,6 +11,13 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
 
 ### Fixed
 
+- **Watchdog fix() tolerates a lock-held leader without a PID entry:**
+  the supervisor exports `supervisor.pid` only after acquiring the leader
+  lock, so `watchdog --fix` running in that startup window -- or after the
+  PID file is deleted while the supervisor runs -- crashed with
+  `AttributeError` while reading the missing PID entry. It now reports a
+  clean no-op (`action=none`, `detail=supervisor already running`,
+  `pid=null`), matching the already-safe `--check`/health paths.
 - **Endless reason stays in persisted state:** regression coverage pins
   `stop_reason=cost_cap:<task>` in `state.json` when an endless run ends on a
   per-task cost cap, so the persisted state continues to match the report and
@@ -148,7 +155,8 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
   env fallback (default and config values, whitespace, explicit `0` and
   positive values preserved), and strict boolean env parsing (typos raise
   naming the variable for all five flags, valid values accepted, unset/empty
-  defaults preserved).
+  defaults preserved), plus the watchdog fix() no-op when the leader lock is
+  held without a PID entry (clean report, leader-consistent `check()` issues).
 
 ## [0.2.1] — 2027-01-01
 
