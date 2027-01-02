@@ -307,6 +307,11 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
   ghost named `line\nname.txt` surviving the commit while only the task's own
   file reaches HEAD.
 
+- **German README mirrors the commit-ownership rule:** the English README
+  documents unchanged pre-existing dirty/untracked files as excluded from a
+  commit even when a harness stages them with `git add -A`; README.de.md now
+  carries the same statement, keeping the translated front page in sync.
+
 ### Tests
 
 - Regression coverage for the endless cost-cap `stop_reason` invariant, TUI
