@@ -150,7 +150,7 @@ file per process.
 
 | Variable | Default | Behavior |
 |----------|---------|----------|
-| `AUTOPILOT_MAX_TASK_COST_USD` | unset | Per-task cap enforced on reported cost. Unknown pre-claim estimates are allowed by default; if the harness reports no cost, the cap cannot be enforced for that run. |
+| `AUTOPILOT_MAX_TASK_COST_USD` | unset | Per-task cap enforced on reported cost. Unknown pre-claim estimates are allowed by default; if the harness reports no cost, the cap cannot be enforced for that run. Spend already over the cap is still enforced pre-claim: a cost-blocked task is not re-claimed for another paid attempt (even after `autopilot retry`). |
 | `AUTOPILOT_COST_CAP_REQUIRE_ESTIMATE` | `0` | `1` opts into fail-closed pre-claim blocking when the cost estimate is unknown (needed for harnesses without an estimator, including OpenCode). |
 | `AUTOPILOT_REQUIRE_VERIFY` | `1` | Verification required before commit; `0` is an explicit opt-out. Empty `verify_commands` with verification required is a hard failure. |
 | `AUTOPILOT_ALLOW_PUSH` | `0` | Explicit opt-in for push after verification. Push failure is non-success (exit `1`). |
@@ -158,6 +158,13 @@ file per process.
 | `AUTOPILOT_ALLOW_PROTECTED_BRANCH` | `0` | `1` permits running/committing on `main`/`master` as the baseline branch; default refuses them. |
 | `AUTOPILOT_STALL_POLICY` | `stop_process_group` | `wait`, `checkpoint_request`, `stop_process_group`, `end_run`. |
 | `AUTOPILOT_STALL_WINDOWS` | `1` | Consecutive empty activity windows before a stall. |
+
+Boolean policy flags accept `0`/`1`, `true`/`false`, `yes`/`no`, `on`/`off`
+(case-insensitive); any other non-empty value is a configuration error (exit
+`2`) rather than a silent default, so a typo cannot drop an explicit opt-in.
+`AUTOPILOT_ALERT_MAX_PER_MINUTE` falls back to the supervision config value on
+invalid or negative input (never to unlimited); explicit `0` remains the
+"unlimited" sentinel.
 
 ### Provider and model configuration
 

@@ -49,7 +49,7 @@ def _parse_positive_int(raw: str | None, name: str) -> int:
     return value
 
 
-def _env_bool(raw: str | None, default: bool) -> bool:
+def _env_bool(raw: str | None, default: bool, name: str) -> bool:
     if raw is None or not str(raw).strip():
         return default
     text = str(raw).strip().lower()
@@ -57,7 +57,12 @@ def _env_bool(raw: str | None, default: bool) -> bool:
         return False
     if text in {"1", "true", "yes", "on"}:
         return True
-    return default
+    # Fail closed like the module's other parsers: a typo (e.g. "ture") must
+    # surface as a config error instead of silently dropping an explicit
+    # operator opt-in.
+    raise PolicyError(
+        f"invalid {name}: {raw!r} (use 0/1, true/false, yes/no, or on/off)"
+    )
 
 
 def _parse_cap(raw: str | None) -> float | None:
@@ -107,17 +112,25 @@ class Policy:
         return cls(
             max_task_cost_usd=_parse_cap(source.get("AUTOPILOT_MAX_TASK_COST_USD")),
             require_verification=_env_bool(
-                source.get("AUTOPILOT_REQUIRE_VERIFY"), True
+                source.get("AUTOPILOT_REQUIRE_VERIFY"), True, "AUTOPILOT_REQUIRE_VERIFY"
             ),
-            allow_push=_env_bool(source.get("AUTOPILOT_ALLOW_PUSH"), False),
+            allow_push=_env_bool(
+                source.get("AUTOPILOT_ALLOW_PUSH"), False, "AUTOPILOT_ALLOW_PUSH"
+            ),
             allow_protected_push=_env_bool(
-                source.get("AUTOPILOT_ALLOW_PROTECTED_PUSH"), False
+                source.get("AUTOPILOT_ALLOW_PROTECTED_PUSH"),
+                False,
+                "AUTOPILOT_ALLOW_PROTECTED_PUSH",
             ),
             allow_protected_branch=_env_bool(
-                source.get("AUTOPILOT_ALLOW_PROTECTED_BRANCH"), False
+                source.get("AUTOPILOT_ALLOW_PROTECTED_BRANCH"),
+                False,
+                "AUTOPILOT_ALLOW_PROTECTED_BRANCH",
             ),
             require_cost_estimate=_env_bool(
-                source.get("AUTOPILOT_COST_CAP_REQUIRE_ESTIMATE"), False
+                source.get("AUTOPILOT_COST_CAP_REQUIRE_ESTIMATE"),
+                False,
+                "AUTOPILOT_COST_CAP_REQUIRE_ESTIMATE",
             ),
             stall_policy=stall_policy,
             stall_windows=_parse_positive_int(
@@ -159,6 +172,27 @@ class Policy:
                 raise CostCapExceeded(
                     "cost estimate unknown while a hard task cap is configured "
                     "(AUTOPILOT_COST_CAP_REQUIRE_ESTIMATE=1)",
+                    task_id=task_id,
+                )
+            # An unknown estimate does not excuse ledger-derived spend: a
+            # task that already exceeded the cap must not be claimed for
+            # another paid attempt (e.g. via a targeted retry after a
+            # cost-blocked run). Validate the spent amount like the estimated
+            # branch and treat the unknown estimate as zero.
+            if isinstance(spent_usd, bool):
+                raise PolicyError("cost amounts must be numbers")
+            try:
+                spent = float(spent_usd)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise PolicyError("cost amounts must be numbers") from exc
+            if not math.isfinite(spent):
+                raise PolicyError("cost amounts must be finite")
+            if spent < 0:
+                raise PolicyError("cost amounts must be non-negative")
+            if spent > cap_value:
+                raise CostCapExceeded(
+                    f"task {task_id}: spent {spent:.4f} exceeds cap {cap_value:.4f} "
+                    "(pre-claim estimate unknown)",
                     task_id=task_id,
                 )
             return

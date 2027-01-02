@@ -45,9 +45,17 @@ def _parse_int(raw: str | None, default: int) -> int:
     if raw is None or not str(raw).strip():
         return default
     try:
-        return max(0, int(str(raw).strip()))
+        value = int(str(raw).strip())
     except ValueError:
         return default
+    if value < 0:
+        # Negative values are invalid input, not a request to disable the
+        # limit: 0 is the "unlimited" sentinel, so clamping negatives to 0
+        # would silently fail open. Fall back to the configured default
+        # (the safe direction), matching the JSON config parser which
+        # rejects negatives outright.
+        return default
+    return value
 
 
 def _safe_int(value: Any, default: int = 0) -> int:

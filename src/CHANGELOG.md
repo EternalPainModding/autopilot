@@ -65,6 +65,30 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
   health endpoint's bounded 1 MiB tail therefore under-counted the cost summary
   and could hide stall events whenever the window began on a line boundary.
   Only a genuinely mid-file offset drops its partial first line now.
+- **Cost cap enforces spent amounts pre-claim when the estimate is unknown:**
+  `Policy.check_cost` returned early without comparing ledger-derived
+  `spent_usd` against the cap whenever the pre-claim estimate was unknown —
+  the default for OpenCode. A task that had already exceeded the cap (e.g.
+  blocked as `cost_cap_exceeded`, then requeued by `autopilot retry`) could be
+  claimed and run another paid attempt. The unknown-estimate branch now
+  validates the spent amount and refuses claims once spend exceeds the cap,
+  with the same verdict as an explicit `0.0` estimate; unknown estimates that
+  are merely *unknown* (no spend recorded yet) remain non-fatal by default.
+- **Negative alert rate limit no longer fails open:**
+  `AUTOPILOT_ALERT_MAX_PER_MINUTE=-5` clamped to `0`, which is the "unlimited"
+  sentinel, silently disabling alert rate limiting for all destinations.
+  Negative values are now invalid input and fall back to the supervision
+  config value (the safe direction), matching the JSON config parser that
+  rejects negatives outright. Explicit `0` still means unlimited.
+- **Malformed boolean env values are config errors:** a typo such as
+  `AUTOPILOT_COST_CAP_REQUIRE_ESTIMATE=ture` silently dropped the operator's
+  explicit fail-closed opt-in. The five boolean policy flags
+  (`AUTOPILOT_REQUIRE_VERIFY`, `AUTOPILOT_ALLOW_PUSH`,
+  `AUTOPILOT_ALLOW_PROTECTED_PUSH`, `AUTOPILOT_ALLOW_PROTECTED_BRANCH`,
+  `AUTOPILOT_COST_CAP_REQUIRE_ESTIMATE`) now raise a `PolicyError` naming the
+  variable (exit `2`), consistent with the module's other strict parsers;
+  `0`/`1`, `true`/`false`, `yes`/`no`, `on`/`off` (case-insensitive) and
+  empty/unset remain accepted.
 
 ### Tests
 
@@ -83,7 +107,15 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
   ledger bounded-tail line-boundary regressions (boundary-aligned windows keep
   intact lines, mid-file offsets still drop the partial line, an every-offset
   sweep pins the invariant, and boundary-aligned cost events count in the
-  health cost summary).
+  health cost summary), plus cost-cap spent enforcement with unknown
+  estimates (over-cap spend blocks, zero-estimate consistency across
+  boundaries, spent validation without an estimate, inert without a cap,
+  unchanged strict-estimate mode, and a pre-claim block through
+  `Queue.claim` with a `cost_blocked` ledger event), negative alert rate-limit
+  env fallback (default and config values, whitespace, explicit `0` and
+  positive values preserved), and strict boolean env parsing (typos raise
+  naming the variable for all five flags, valid values accepted, unset/empty
+  defaults preserved).
 
 ## [0.2.1] — 2027-01-01
 

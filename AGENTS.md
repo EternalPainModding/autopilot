@@ -122,7 +122,7 @@ bin/autopilot-check                  # or: autopilot check --root .
   PYTHONPATH=src .venv/bin/python -m unittest discover -s src/tests
   ```
 
-- Current count: **419 tests** (`Ran 419 tests ... OK` with the pinned deps in
+- Current count: **432 tests** (`Ran 432 tests ... OK` with the pinned deps in
   `.venv`, zero skips). A system Python without Textual skips the optional
   Textual tests (21 skips); use `.venv/bin/python` for the full zero-skip
   suite.
@@ -178,7 +178,9 @@ bin/autopilot-check                  # or: autopilot check --root .
 - **Cost cap:** `AUTOPILOT_MAX_TASK_COST_USD` is enforced on reported cost.
   Unknown pre-claim estimates are allowed by default (OpenCode has no reliable
   estimate); `AUTOPILOT_COST_CAP_REQUIRE_ESTIMATE=1` opts into fail-closed
-  pre-claim blocking.
+  pre-claim blocking. Spend already over the cap is enforced pre-claim too: a
+  cost-blocked task is not re-claimed for another paid attempt. Boolean policy
+  env flags reject malformed values (exit `2`) instead of silently defaulting.
 - **Verify fail-closed:** `verify: true` with empty `verify_commands` fails
   unless verification is explicitly disabled (`verify: false` or
   `AUTOPILOT_REQUIRE_VERIFY=0`).
