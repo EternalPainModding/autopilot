@@ -567,6 +567,43 @@ def _parse_endless(raw: Any) -> EndlessConfig:
                     "endless: repo stall_windows",
                     minimum=1,
                 )
+            # Repo entries also honor retries/commit_required/
+            # verify_timeout_seconds (resolve_round_spec). Validate them at
+            # load like the other levels so malformed values fail closed
+            # instead of being silently coerced per round ("many" -> 0,
+            # "banana" -> default, true -> 1.0). Explicit null stays None:
+            # it keeps falling through to the endless/defaults setting.
+            if "retries" in repo_entry:
+                repo_entry["retries"] = _as_optional_int(
+                    repo_entry.get("retries"),
+                    "endless: repo retries",
+                    minimum=0,
+                )
+            if "commit_required" in repo_entry:
+                if repo_entry.get("commit_required") is not None:
+                    repo_entry["commit_required"] = _as_bool(
+                        repo_entry.get("commit_required"),
+                        "endless: repo commit_required",
+                    )
+            if "verify_timeout_seconds" in repo_entry:
+                timeout_raw = repo_entry.get("verify_timeout_seconds")
+                if timeout_raw is not None:
+                    if isinstance(timeout_raw, bool):
+                        raise ConfigError(
+                            "endless: repo verify_timeout_seconds must be a number"
+                        )
+                    try:
+                        timeout_number = float(timeout_raw)
+                    except (TypeError, ValueError, OverflowError) as exc:
+                        raise ConfigError(
+                            "endless: repo verify_timeout_seconds must be a number"
+                        ) from exc
+                    if not math.isfinite(timeout_number) or timeout_number <= 0:
+                        raise ConfigError(
+                            "endless: repo verify_timeout_seconds must be "
+                            "finite and > 0"
+                        )
+                    repo_entry["verify_timeout_seconds"] = timeout_number
             repos.append(repo_entry)
         else:
             raise ConfigError("endless: each repo entry must be a mapping or string")

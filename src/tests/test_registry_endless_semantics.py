@@ -16,6 +16,14 @@ got the default instead:
 - ``defaults.stall_action`` (parked in ``defaults.extra``, never read);
 - ``defaults.stop_after`` (parked in ``defaults.extra``, never read).
 
+Round 8 continued the same sweep for the other repo-entry keys honored by
+``resolve_round_spec``: ``retries``, ``commit_required``, and
+``verify_timeout_seconds`` were read but never validated at parse time, so
+malformed values were silently coerced (``retries: "many"`` -> 0,
+``retries: -2`` -> clamped to 0, ``commit_required: "banana"`` -> the
+default, ``verify_timeout_seconds: true`` -> 1.0) instead of failing closed
+like the same keys at task, defaults, and endless level.
+
 Precedence now matches the rest of the registry: repo entry > endless level >
 defaults, and for the boundary: top-level > task-level > defaults.
 
@@ -392,6 +400,121 @@ class EndlessRepoStallValidationTests(unittest.TestCase):
                     state_dir=Path(tmp),
                     defaults=registry.defaults,
                 )
+
+
+class EndlessRepoPolicyValidationTests(unittest.TestCase):
+    """Repo entries honor retries/commit_required/verify_timeout_seconds.
+
+    These keys were read by ``resolve_round_spec`` but never validated at
+    parse time, so malformed values were silently coerced (``retries:
+    "many"`` -> 0, ``retries: -2`` -> clamped to 0, ``commit_required:
+    "banana"`` -> the default, ``verify_timeout_seconds: true`` -> 1.0)
+    instead of failing closed like the same keys at task, defaults, and
+    endless level. Explicit ``null`` keeps falling through to the
+    endless/defaults setting.
+    """
+
+    def _repo_registry(self, **repo_extra):
+        data = _endless_registry()
+        data["endless"]["repos"][0].update(repo_extra)
+        return data
+
+    def test_repo_retries_malformed_rejected_at_parse(self):
+        for bad in ("many", " ", "", -1, -2, 1.5, True, [], [1], {}, {"a": 1}):
+            with self.subTest(bad=repr(bad)):
+                with self.assertRaises(ConfigError):
+                    _resolve(
+                        self._repo_registry(retries=bad),
+                        defaults={"retries": 3},
+                    )
+
+    def test_repo_retries_valid_values_reach_spec(self):
+        _, spec = _resolve(
+            self._repo_registry(retries="2"), defaults={"retries": 3}
+        )
+        self.assertEqual(spec.retries, 2)
+        # 0 disables retries; it must not fall back to the defaults budget.
+        _, spec = _resolve(self._repo_registry(retries=0), defaults={"retries": 3})
+        self.assertEqual(spec.retries, 0)
+        # Explicit null keeps falling through to the defaults budget.
+        _, spec = _resolve(
+            self._repo_registry(retries=None), defaults={"retries": 3}
+        )
+        self.assertEqual(spec.retries, 3)
+
+    def test_repo_commit_required_malformed_rejected_at_parse(self):
+        for bad in ("banana", "x", [], [1], {}, {"a": 1}):
+            with self.subTest(bad=repr(bad)):
+                with self.assertRaises(ConfigError):
+                    _resolve(self._repo_registry(commit_required=bad))
+
+    def test_repo_commit_required_valid_values_reach_spec(self):
+        _, spec = _resolve(self._repo_registry(commit_required="yes"))
+        self.assertTrue(spec.commit_required)
+        _, spec = _resolve(self._repo_registry(commit_required="off"))
+        self.assertFalse(spec.commit_required)
+        _, spec = _resolve(self._repo_registry(commit_required=1))
+        self.assertTrue(spec.commit_required)
+        _, spec = _resolve(self._repo_registry(commit_required=0))
+        self.assertFalse(spec.commit_required)
+        # Explicit null keeps falling through to the defaults setting.
+        _, spec = _resolve(
+            self._repo_registry(commit_required=None),
+            defaults={"commit_required": True},
+        )
+        self.assertTrue(spec.commit_required)
+
+    def test_repo_verify_timeout_malformed_rejected_at_parse(self):
+        for bad in (
+            True,
+            False,
+            0,
+            -1,
+            "abc",
+            "",
+            float("nan"),
+            float("inf"),
+            [],
+            {},
+        ):
+            with self.subTest(bad=repr(bad)):
+                with self.assertRaises(ConfigError):
+                    _resolve(self._repo_registry(verify_timeout_seconds=bad))
+
+    def test_repo_verify_timeout_valid_values_reach_spec(self):
+        _, spec = _resolve(
+            self._repo_registry(verify_timeout_seconds="12"),
+            defaults={"verify_timeout_seconds": 30},
+        )
+        self.assertEqual(spec.verify_timeout_seconds, 12.0)
+        # Explicit null keeps falling through to the defaults budget.
+        _, spec = _resolve(
+            self._repo_registry(verify_timeout_seconds=None),
+            defaults={"verify_timeout_seconds": 30},
+        )
+        self.assertEqual(spec.verify_timeout_seconds, 30.0)
+
+    def test_programmatic_bad_repo_policy_values_raise_in_resolve(self):
+        # Defense in depth: a programmatic EndlessConfig must not silently
+        # coerce malformed repo policy values either.
+        for field, bad in (
+            ("retries", "many"),
+            ("retries", -2),
+            ("commit_required", "banana"),
+            ("verify_timeout_seconds", True),
+            ("verify_timeout_seconds", float("inf")),
+        ):
+            registry = parse_registry_mapping(_endless_registry())
+            registry.endless.repos[0][field] = bad
+            with self.subTest(field=field, bad=repr(bad)):
+                with tempfile.TemporaryDirectory() as tmp:
+                    with self.assertRaises(ConfigError):
+                        resolve_round_spec(
+                            registry.endless,
+                            round_number=1,
+                            state_dir=Path(tmp),
+                            defaults=registry.defaults,
+                        )
 
 
 if __name__ == "__main__":

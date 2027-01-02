@@ -189,6 +189,17 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
   integer >= 1, booleans rejected, numeric strings still accepted) and
   `resolve_round_spec` fails closed on programmatic configs too, so bad config
   exits `2` before any paid attempt.
+- **Endless repo entries reject malformed policy keys:** `retries`,
+  `commit_required`, and `verify_timeout_seconds` were honored per round but
+  never validated at load, so a typo was silently coerced: `retries: "many"`
+  (or a negative value) became `0`, `commit_required: "banana"` became the
+  defaults setting, and `verify_timeout_seconds: true` became `1.0` (or
+  `inf`/non-finite values passed through). These keys now validate at load
+  like the same keys at task/defaults/endless level (integer >= 0 / boolean /
+  finite positive, booleans rejected, numeric strings and `yes`/`no`-style
+  strings accepted), explicit `null` keeps falling through to the
+  endless/defaults setting, and `resolve_round_spec` fails closed on
+  programmatic configs too — bad config exits `2` before any paid attempt.
 
 - **Status projection and watchdog/command regressions:** expanded-glyph style
   span remapping, resolved status parity across TUI/headless/health (including
@@ -252,7 +263,14 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
   or zero window counts) rejected at parse, repo `0` honored instead of
   replaced, numeric strings accepted, repo windows reaching the round spec,
   and a programmatic `EndlessConfig` failing closed in `resolve_round_spec`
-  instead of silently falling back).
+  instead of silently falling back), plus repo-level `retries`,
+  `commit_required`, and `verify_timeout_seconds` validation: malformed
+  values (non-integer/negative retries, non-boolean `commit_required`,
+  booleans/non-positive/non-finite verify budgets) rejected at parse, valid
+  values and numeric strings reaching the round spec, explicit `null`
+  falling through to the endless/defaults setting, programmatic configs
+  failing closed in `resolve_round_spec`, and a health pin that a persisted
+  state `stop_reason` wins over the STOP file reason).
 
 ## [0.2.1] — 2027-01-01
 

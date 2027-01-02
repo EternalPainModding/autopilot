@@ -205,16 +205,24 @@ class EndlessRoundSpec:
 
 
 def _coerce_bool(value: Any, default: bool) -> bool:
+    """Coerce a bool-ish config value; ``None`` means "use ``default``".
+
+    Malformed values raise ``ConfigError`` instead of silently falling back,
+    mirroring the registry's fail-closed ``commit_required`` rules at task,
+    defaults, and endless level.
+    """
     if value is None:
         return default
     if isinstance(value, bool):
         return value
+    if isinstance(value, (int, float)):
+        return bool(value)
     text = str(value).strip().lower()
     if text in {"true", "yes", "1", "on"}:
         return True
-    if text in {"false", "no", "0", "off"}:
+    if text in {"false", "no", "0", "off", ""}:
         return False
-    return default
+    raise ConfigError("endless: commit_required must be a boolean")
 
 
 def _coerce_commands(value: Any) -> tuple[str, ...]:
@@ -300,6 +308,28 @@ def _parse_endless_stall_windows(value: Any, field_name: str) -> int | None:
     return number
 
 
+def _parse_endless_retries(value: Any, field_name: str) -> int:
+    """Validate a resolved retry budget (integer >= 0).
+
+    Mirrors the parse-time rules (booleans and non-integral floats rejected,
+    numeric strings accepted) so a malformed value can never be silently
+    truncated or clamped to 0. ``None`` means "unset" and resolves to 0.
+    """
+    if value is None:
+        return 0
+    if isinstance(value, bool):
+        raise ConfigError(f"{field_name} must be an integer")
+    if isinstance(value, float) and not value.is_integer():
+        raise ConfigError(f"{field_name} must be an integer")
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ConfigError(f"{field_name} must be an integer") from exc
+    if number < 0:
+        raise ConfigError(f"{field_name} must be >= 0")
+    return number
+
+
 def _model_for(
     endless: EndlessConfig, repo_entry: Mapping[str, Any], theme_entry: Any, round_number: int
 ) -> str | None:
@@ -350,6 +380,9 @@ def resolve_round_spec(
         or endless.verify_commands
         or defaults.verify_commands
     )
+    # Fail closed on malformed repo/endless values instead of silently
+    # coercing them (``_coerce_bool`` raises); explicit null falls through
+    # to the endless/defaults setting.
     commit_required = _coerce_bool(
         repo_entry.get("commit_required", endless.commit_required),
         bool(defaults.commit_required),
@@ -365,10 +398,9 @@ def resolve_round_spec(
     retries = repo_entry.get("retries", endless.retries)
     if retries is None:
         retries = defaults.retries
-    try:
-        retries_int = max(0, int(retries))
-    except (TypeError, ValueError, OverflowError):
-        retries_int = 0
+    # Fail closed on malformed repo/endless values instead of silently
+    # clamping or truncating them to 0 (task/defaults/endless parse rules).
+    retries_int = _parse_endless_retries(retries, "endless: retries")
     # Stall settings resolve repo entry > endless level > defaults, matching
     # the precedence used for verify_commands/harness/retries. The endless
     # level lives in EndlessConfig.extra (validated at parse time).
@@ -410,9 +442,16 @@ def resolve_round_spec(
             f"endless repo entry stall_windows must be an integer >= 1 "
             f"(from {stall_windows!r})"
         ) from exc
-    verify_timeout = repo_entry.get(
-        "verify_timeout_seconds", defaults.verify_timeout_seconds
-    )
+    # Explicit null keeps falling through to the defaults budget (the same
+    # fall-through the retries/commit_required lookups above use); bools and
+    # non-finite values fail closed like the task/defaults parse rules.
+    verify_timeout = repo_entry.get("verify_timeout_seconds")
+    if verify_timeout is None:
+        verify_timeout = defaults.verify_timeout_seconds
+    if verify_timeout is not None and isinstance(verify_timeout, bool):
+        raise ConfigError(
+            "endless repo entry verify_timeout_seconds must be a number"
+        )
     try:
         verify_timeout_seconds = (
             float(verify_timeout) if verify_timeout is not None else None
@@ -421,9 +460,11 @@ def resolve_round_spec(
         raise ConfigError(
             "endless repo entry verify_timeout_seconds must be a number"
         ) from exc
-    if verify_timeout_seconds is not None and not verify_timeout_seconds > 0:
+    if verify_timeout_seconds is not None and (
+        not math.isfinite(verify_timeout_seconds) or verify_timeout_seconds <= 0
+    ):
         raise ConfigError(
-            "endless repo entry verify_timeout_seconds must be > 0"
+            "endless repo entry verify_timeout_seconds must be finite and > 0"
         )
     memory_path = memory_path_for(state_dir)
     memory_tail = read_memory_tail(state_dir)

@@ -83,6 +83,26 @@ class HealthEndpointTests(unittest.TestCase):
             self.assertEqual(stopped["stop_reason"], "operator pause")
             self.assertIn("stop_active", stopped["issues"])
 
+    def test_health_payload_state_stop_reason_wins_over_stop_file(self):
+        # A persisted state reason always wins; only an empty state reason
+        # falls back to the STOP file reason (pins the precedence the
+        # health stop_reason resolution implements).
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            StateStore(state_dir).request_stop("file reason")
+            StateStore(state_dir).save(
+                {
+                    "status": "running",
+                    "running": True,
+                    "current_task": "t1",
+                    "tasks": [{"id": "t1", "state": "running"}],
+                    "stop_reason": "state reason",
+                }
+            )
+            payload = health_payload(state_dir)
+            self.assertTrue(payload["stop_requested"])
+            self.assertEqual(payload["stop_reason"], "state reason")
+
     def test_health_endpoint_smoke_loopback(self):
         with tempfile.TemporaryDirectory() as tmp:
             state_dir = Path(tmp)

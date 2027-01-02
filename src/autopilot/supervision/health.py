@@ -191,12 +191,13 @@ def health_payload(
         issues=tuple(found),
     )
     stop_reason = str(current_state.get("stop_reason") or "")
-    if stop_requested:
-        file_reason = store.stop_reason()
-        if not stop_reason and file_reason:
-            stop_reason = file_reason
-        elif file_reason and not current_state.get("stop_reason"):
-            stop_reason = file_reason
+    if stop_requested and not stop_reason:
+        # An empty state reason falls back to the STOP file reason; a
+        # persisted state reason always wins. (The previous second branch
+        # was unreachable: ``stop_reason`` is derived from
+        # ``current_state.get("stop_reason")``, so both conditions were
+        # equivalent.)
+        stop_reason = store.stop_reason() or stop_reason
     if not stop_reason:
         stop_reason = snapshot.get("stop_reason", "")
     snapshot["stop_reason"] = stop_reason
