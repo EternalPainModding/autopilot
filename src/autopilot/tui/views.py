@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import textwrap
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -137,6 +138,38 @@ def _safe_float(value: Any) -> float | None:
     if not math.isfinite(number):
         return None
     return number
+
+
+def _cost_number(value: Any) -> float:
+    """Parse a cost amount without hiding infinity from the display.
+
+    ``_safe_float`` treats inf/nan as missing, which turned a summed overflow
+    into a misleading ``0.0000`` header and ``nan%`` shares.  Costs are
+    formatted explicitly instead so finite-but-huge aggregates stay visible.
+    """
+    if isinstance(value, bool):
+        return 0.0
+    try:
+        return float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+
+
+def _format_usd(value: Any) -> str:
+    number = _cost_number(value)
+    if math.isnan(number):
+        return "nan"
+    if math.isinf(number):
+        return "inf" if number > 0 else "-inf"
+    return f"{number:.4f}"
+
+
+def _cost_share(row_total: float, grand_total: float) -> str:
+    if not math.isfinite(row_total) or not math.isfinite(grand_total):
+        return "—"
+    if grand_total <= 0:
+        return "0%"
+    return f"{row_total / grand_total * 100.0:.0f}%"
 
 
 # Friendly, consistent empty states shared by the plain and Textual renderers.
@@ -1309,8 +1342,28 @@ def render_header(
         lines.append("  ".join(tokens))
     else:
         lines.extend(_wrap_tokens(tokens, width, sep="  "))
-    result = "\n".join(lines)
-    return _ascii_sanitize(result) if projection.ascii_mode else result
+    sanitized: list[str] = []
+    for line in lines:
+        cleaned = _display_text(
+            line,
+            ascii_mode=projection.ascii_mode,
+            flatten=False,
+        )
+        if width is None:
+            sanitized.extend(cleaned.split("\n"))
+        else:
+            # A multiline banner is already width-fit; wrapping its lines
+            # together would collapse them into one overly long paragraph.
+            for part in cleaned.split("\n"):
+                sanitized.extend(
+                    _hanging_wrap(
+                        part,
+                        width,
+                        first_prefix="",
+                        continuation_prefix="",
+                    )
+                )
+    return "\n".join(sanitized)
 
 
 def _header(projection: Projection) -> str:
@@ -1327,8 +1380,137 @@ def _clamp_selection(count: int, selection: int) -> int:
     return max(0, min(int(selection), count - 1))
 
 
-def _cell(value: Any) -> str:
-    return str(value).replace("\n", " ").replace("\r", " ")
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b(?:"
+    r"\[[0-?]*[ -/]*[@-~]"  # CSI sequences (colors, cursor movement, clears)
+    r"|\][^\x07\x1b]*(?:\x07|\x1b\\)"  # OSC sequences (clipboard, titles)
+    r"|[()#][0-9A-Za-z]"  # character-set designators
+    r"|[@-_]"
+    r")"
+)
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def _expand_tabstops(text: str, tab_size: int = 4) -> str:
+    """Expand tabs to spaces using terminal tab stops (no backslash escapes)."""
+    out: list[str] = []
+    column = 0
+    for char in text:
+        if char == "\t":
+            spaces = tab_size - (column % tab_size)
+            out.append(" " * spaces)
+            column += spaces
+        else:
+            out.append(char)
+            column += _display_width(char)
+    return "".join(out)
+
+
+def _display_text(
+    value: Any,
+    *,
+    ascii_mode: bool = False,
+    flatten: bool = True,
+) -> str:
+    """Sanitize free-form text before it reaches the terminal or a table.
+
+    Strips ANSI/OSC/control sequences (which can otherwise inject terminal
+    escapes such as clipboard writes or screen clears), expands tabs to
+    spaces so measurement matches terminal cells, and optionally flattens
+    newlines so a value cannot split a table row.  In ASCII mode decoration
+    glyphs are translated before widths are measured.
+    """
+    text = _ANSI_ESCAPE_RE.sub("", str(value))
+    text = _CONTROL_RE.sub(" ", text)
+    text = _expand_tabstops(text)
+    if flatten:
+        text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", " ")
+    else:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    if ascii_mode:
+        text = "".join(_ASCII_GLYPHS.get(char, char) for char in text)
+    return text
+
+
+def _last_error_suffix(task: dict[str, Any], raw: str) -> str:
+    """Return a failure suffix without duplicating the embedded detail.
+
+    ``failure_summary`` mirrors ``last_error`` detail, so appending both made
+    long errors appear twice in the queue and status views.
+    """
+    summary = failure_summary(task)
+    if not summary:
+        return ""
+    # Suppress only when the raw value already contains the rendered summary;
+    # otherwise the summary adds the human-readable label (for example
+    # "verify failed" for a raw "verify_failed:exit 1").
+    if summary in raw:
+        return ""
+    return f"  [{summary}]"
+
+
+def _hanging_wrap(
+    text: str,
+    width: int | None,
+    *,
+    first_prefix: str = "",
+    continuation_prefix: str = "",
+) -> list[str]:
+    """Wrap text with distinct indentation for the first and later lines."""
+    if width is None or width <= 0:
+        return [first_prefix + text]
+    first_width = _display_width(first_prefix)
+    continuation_width = _display_width(continuation_prefix)
+    inner = max(1, width - max(first_width, continuation_width))
+    wrapped = textwrap.wrap(
+        text,
+        width=inner,
+        break_long_words=True,
+        break_on_hyphens=False,
+        replace_whitespace=False,
+        drop_whitespace=True,
+    ) or [""]
+    chunks: list[str] = []
+    for part in wrapped:
+        while part:
+            if _display_width(part) <= inner:
+                chunks.append(part)
+                part = ""
+            else:
+                head, part = _split_token(part, inner)
+                chunks.append(head)
+    if not chunks:
+        return [first_prefix + text]
+    return [
+        (first_prefix if index == 0 else continuation_prefix) + chunk
+        for index, chunk in enumerate(chunks)
+    ]
+
+
+def _last_error_lines(
+    error: Any,
+    task: dict[str, Any] | None = None,
+    *,
+    width: int | None = None,
+    ascii_mode: bool = False,
+) -> list[str]:
+    """Format a task error as one or more wrapped lines without duplication."""
+    raw = str(error or "")
+    suffix = _last_error_suffix(task or {}, raw)
+    text = _display_text(raw, ascii_mode=ascii_mode, flatten=True)
+    if suffix:
+        text = _display_text(f"{text}{suffix}", ascii_mode=ascii_mode, flatten=True)
+    prefix = "      last_error: "
+    return _hanging_wrap(
+        text,
+        width,
+        first_prefix=prefix,
+        continuation_prefix=" " * len(prefix),
+    )
+
+
+def _cell(value: Any, *, ascii_mode: bool = False) -> str:
+    return _display_text(value, ascii_mode=ascii_mode, flatten=True)
 
 
 def _table_lines(
@@ -1353,7 +1535,7 @@ def _table_lines(
         return []
     cols = len(headers)
     widths = [_display_width(str(header)) for header in headers]
-    clean_rows = [[_cell(cell) for cell in row] for row in rows]
+    clean_rows = [[_cell(cell, ascii_mode=ascii_mode) for cell in row] for row in rows]
     for row in clean_rows:
         for index in range(min(cols, len(row))):
             widths[index] = max(widths[index], _display_width(row[index]))
@@ -1373,7 +1555,11 @@ def _table_lines(
     ellipsis_ascii = ascii_mode
 
     def fit(value: Any, width: int, align: str) -> str:
-        text = _truncate(_cell(value), width, ascii_mode=ellipsis_ascii)
+        text = _truncate(
+            _cell(value, ascii_mode=ascii_mode),
+            width,
+            ascii_mode=ascii_mode,
+        )
         return _pad(text, width, align)
 
     def join_cells(cells: list[str]) -> str:
@@ -1532,13 +1718,14 @@ def _queue_body(
     task = projection.tasks[selection]
     error = task.get("last_error")
     if error:
-        summary = failure_summary(task)
-        suffix = f"  [{summary}]" if summary else ""
-        error_line = f"      last_error: {error}{suffix}"
-        if width is None:
-            lines.append(error_line)
-        else:
-            lines.extend(_wrap_line(error_line, width))
+        lines.extend(
+            _last_error_lines(
+                error,
+                task,
+                width=width,
+                ascii_mode=projection.ascii_mode,
+            )
+        )
     return lines
 
 
@@ -1706,15 +1893,15 @@ def _cost_body(
     cost = projection.cost or cost_summary([])
     rows = _cost_rows(projection.events)
     selection = _clamp_selection(len(rows), selection)
-    reported = _safe_float(cost.get("reported_usd", 0.0)) or 0.0
-    estimated = _safe_float(cost.get("estimated_usd", 0.0)) or 0.0
+    reported = _cost_number(cost.get("reported_usd", 0.0))
+    estimated = _cost_number(cost.get("estimated_usd", 0.0))
     total = reported + estimated
     lines = [
         _view_title(View.COST),
         "",
-        f"  reported_usd : {reported:.4f}",
-        f"  estimated_usd: {estimated:.4f}",
-        f"  total_usd    : {total:.4f}",
+        f"  reported_usd : {_format_usd(reported)}",
+        f"  estimated_usd: {_format_usd(estimated)}",
+        f"  total_usd    : {_format_usd(total)}",
         f"  unknown      : {cost.get('unknown_count', 0)}",
         f"  blocked      : {cost.get('blocked_count', 0)}",
         "",
@@ -1731,14 +1918,14 @@ def _cost_body(
         table_rows: list[list[Any]] = []
         for index, row in enumerate(rows):
             row_total = row["reported"] + row["estimated"]
-            share = (row_total / grand_total * 100.0) if grand_total > 0 else 0.0
+            share = _cost_share(row_total, grand_total)
             full = [
                 _marker(index, selection),
                 row["task"],
-                f"{row['reported']:.4f}",
-                f"{row['estimated']:.4f}",
+                _format_usd(row["reported"]),
+                _format_usd(row["estimated"]),
                 row["unknown"],
-                f"{share:.0f}%",
+                share,
             ]
             if indices is None:
                 table_rows.append([full[0], full[1], f"{row_total:.4f}"])
@@ -1965,11 +2152,17 @@ def _status_body(
             )
         if phase.get("cost_stop"):
             lines.append(kv("endless_cost_stop", True))
+    # Sanitize every status line before wrapping: values come from state and
+    # ledger fields and may carry terminal escapes, tabs or embedded newlines.
+    sanitized = [
+        _display_text(line, ascii_mode=projection.ascii_mode, flatten=True)
+        for line in lines
+    ]
     if width is None:
-        return lines
+        return sanitized
     wrapped: list[str] = []
-    for line in lines:
-        if len(line) <= width:
+    for line in sanitized:
+        if _display_width(line) <= width:
             wrapped.append(line)
         else:
             wrapped.extend(_wrap_line(line, width))
@@ -2020,8 +2213,24 @@ def render_view(
         for line in lines:
             wrapped.extend(_wrap_line(line, width))
         lines = wrapped
-    result = "\n".join(lines)
-    return _ascii_sanitize(result) if projection.ascii_mode else result
+    sanitized: list[str] = []
+    for line in lines:
+        cleaned = _display_text(
+            line,
+            ascii_mode=projection.ascii_mode,
+            flatten=False,
+        )
+        sanitized.extend(
+            _hanging_wrap(
+                cleaned,
+                width,
+                first_prefix="",
+                continuation_prefix="",
+            )
+            if width is not None
+            else [cleaned]
+        )
+    return "\n".join(sanitized)
 
 
 def _json_block(value: Any) -> list[str]:
@@ -2091,8 +2300,24 @@ def render_detail(
         for line in lines:
             wrapped.extend(_wrap_line(line, width))
         lines = wrapped
-    result = "\n".join(lines)
-    return _ascii_sanitize(result) if projection.ascii_mode else result
+    sanitized: list[str] = []
+    for line in lines:
+        cleaned = _display_text(
+            line,
+            ascii_mode=projection.ascii_mode,
+            flatten=False,
+        )
+        sanitized.extend(
+            _hanging_wrap(
+                cleaned,
+                width,
+                first_prefix="",
+                continuation_prefix="",
+            )
+            if width is not None
+            else [cleaned]
+        )
+    return "\n".join(sanitized)
 
 
 _UNSET = object()
@@ -2221,5 +2446,21 @@ def render_screen(
             else:
                 body_lines = _window(body_lines, max(0, height - chrome))
                 lines = [*header_lines, *body_lines, *status_lines, *footer_lines]
-    result = "\n".join(lines)
-    return _ascii_sanitize(result) if projection.ascii_mode else result
+    sanitized: list[str] = []
+    for line in lines:
+        cleaned = _display_text(
+            line,
+            ascii_mode=projection.ascii_mode,
+            flatten=False,
+        )
+        sanitized.extend(
+            _hanging_wrap(
+                cleaned,
+                width,
+                first_prefix="",
+                continuation_prefix="",
+            )
+            if width is not None
+            else [cleaned]
+        )
+    return "\n".join(sanitized)
