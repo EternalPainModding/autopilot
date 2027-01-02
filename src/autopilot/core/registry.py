@@ -201,7 +201,17 @@ class TaskRegistry:
         raise ConfigError(f"unknown task: {task_id}")
 
 
-def _as_string_list(value: Any, field_name: str, task_id: str) -> tuple[str, ...]:
+def _string_list(
+    value: Any, field_name: str, *, scope: str
+) -> tuple[str, ...]:
+    """Parse a YAML string/list command list with a configurable scope.
+
+    ``None`` (unset) becomes empty; ``None`` list items are skipped, matching
+    YAML convenience parsing elsewhere. Nested containers are configuration
+    errors; stringified list items keep quoted YAML and YAML integers behaving
+    like the task/defaults parsers. ``scope`` is the human-readable path
+    prefix used in configuration errors.
+    """
     if value is None:
         return ()
     if isinstance(value, str):
@@ -212,14 +222,17 @@ def _as_string_list(value: Any, field_name: str, task_id: str) -> tuple[str, ...
             if item is None:
                 continue
             if isinstance(item, (dict, list, tuple)):
-                raise ConfigError(
-                    f"task {task_id}: {field_name} entries must be strings"
-                )
+                raise ConfigError(f"{scope}{field_name} entries must be strings")
             text = str(item).strip()
             if text:
                 result.append(text)
         return tuple(result)
-    raise ConfigError(f"task {task_id}: {field_name} must be a string or list")
+    raise ConfigError(f"{scope}{field_name} must be a string or list")
+
+
+def _as_string_list(value: Any, field_name: str, task_id: str) -> tuple[str, ...]:
+    """Task/defaults string-list parser kept as a stable call-site helper."""
+    return _string_list(value, field_name, scope=f"task {task_id}: ")
 
 
 def _as_float(
@@ -325,6 +338,41 @@ def _coerce_verify(value: Any) -> bool | str:
     if lowered in {"false", "no", "0", "off"}:
         return False
     return text
+
+
+def _endless_repo_bool(value: Any, field_name: str) -> bool:
+    """Strict boolean for an endless repo-entry policy key.
+
+    Booleans, 0/1 (and 0.0/1.0), and the usual true/false word forms are
+    accepted; anything else (``"banana"``, 2, 0.5, containers) is a
+    configuration error instead of a silent coercion to truthy/falsy. This
+    mirrors the task/defaults fail-closed rules for endless repo policy keys.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in {"true", "yes", "1", "on"}:
+            return True
+        if text in {"false", "no", "0", "off"}:
+            return False
+    raise ConfigError(f"{field_name} must be a boolean")
+
+
+def _endless_repo_text(value: Any, field_name: str) -> str | None:
+    """Return a trimmed non-empty repo-entry string (empty means unset).
+
+    Non-string values (bools, numbers, containers) are configuration errors.
+    An existing empty string or the value itself being ``None`` means unset,
+    so it can fall through to the endless/defaults level.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ConfigError(f"{field_name} must be a string")
+    return value.strip() or None
 
 
 def _parse_defaults(raw: Any) -> RegistryDefaults:
@@ -537,7 +585,7 @@ def _parse_endless(raw: Any) -> EndlessConfig:
     if not isinstance(repos_raw, (list, tuple)):
         raise ConfigError("endless: 'repos' must be a list")
     repos: list[dict[str, Any]] = []
-    for item in repos_raw:
+    for index, item in enumerate(repos_raw):
         if isinstance(item, str):
             repos.append({"repo": item})
         elif isinstance(item, Mapping):
@@ -568,11 +616,14 @@ def _parse_endless(raw: Any) -> EndlessConfig:
                     minimum=1,
                 )
             # Repo entries also honor retries/commit_required/
-            # verify_timeout_seconds (resolve_round_spec). Validate them at
-            # load like the other levels so malformed values fail closed
-            # instead of being silently coerced per round ("many" -> 0,
-            # "banana" -> default, true -> 1.0). Explicit null stays None:
-            # it keeps falling through to the endless/defaults setting.
+            # verify_timeout_seconds and the model/branch/harness/
+            # verify_commands/fallback_model overrides (PRODUCT_QUICKSTART).
+            # Validate every one of them at load like the other levels so
+            # malformed values fail closed instead of being silently coerced
+            # per round ("many" -> 0, true -> 1.0, a dict harness -> its
+            # repr). Explicit null stays None: it keeps falling through to the
+            # endless/defaults setting, in that order. Empty strings are the
+            # same "unset" sentinel for text/list overrides.
             if "retries" in repo_entry:
                 repo_entry["retries"] = _as_optional_int(
                     repo_entry.get("retries"),
@@ -581,9 +632,14 @@ def _parse_endless(raw: Any) -> EndlessConfig:
                 )
             if "commit_required" in repo_entry:
                 if repo_entry.get("commit_required") is not None:
-                    repo_entry["commit_required"] = _as_bool(
+                    repo_entry["commit_required"] = _endless_repo_bool(
                         repo_entry.get("commit_required"),
                         "endless: repo commit_required",
+                    )
+            if "verify" in repo_entry:
+                if repo_entry.get("verify") is not None:
+                    repo_entry["verify"] = _endless_repo_bool(
+                        repo_entry.get("verify"), "endless: repo verify"
                     )
             if "verify_timeout_seconds" in repo_entry:
                 timeout_raw = repo_entry.get("verify_timeout_seconds")
@@ -604,6 +660,33 @@ def _parse_endless(raw: Any) -> EndlessConfig:
                             "finite and > 0"
                         )
                     repo_entry["verify_timeout_seconds"] = timeout_number
+            if "verify_commands" in repo_entry:
+                if repo_entry.get("verify_commands") is not None:
+                    commands = _string_list(
+                        repo_entry.get("verify_commands"),
+                        "repo verify_commands",
+                        scope=f"endless repo[{index}]: ",
+                    )
+                    # An empty string/list is "unset", not "run nothing",
+                    # so it keeps falling through to the next level.
+                    repo_entry["verify_commands"] = commands or None
+            if "harness" in repo_entry:
+                repo_entry["harness"] = _endless_repo_text(
+                    repo_entry.get("harness"), "endless: repo harness"
+                )
+            if "fallback_model" in repo_entry:
+                repo_entry["fallback_model"] = _endless_repo_text(
+                    repo_entry.get("fallback_model"),
+                    "endless: repo fallback_model",
+                )
+            if "model" in repo_entry:
+                repo_entry["model"] = _endless_repo_text(
+                    repo_entry.get("model"), "endless: repo model"
+                )
+            if "branch" in repo_entry:
+                repo_entry["branch"] = _endless_repo_text(
+                    repo_entry.get("branch"), "endless: repo branch"
+                )
             repos.append(repo_entry)
         else:
             raise ConfigError("endless: each repo entry must be a mapping or string")

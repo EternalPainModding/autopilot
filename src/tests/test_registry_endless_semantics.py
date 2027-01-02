@@ -24,6 +24,16 @@ malformed values were silently coerced (``retries: "many"`` -> 0,
 default, ``verify_timeout_seconds: true`` -> 1.0) instead of failing closed
 like the same keys at task, defaults, and endless level.
 
+Round 10 finished the sweep for the remaining documented repo-entry overrides:
+``verify_commands``, ``harness``, ``model``, ``branch``, ``verify``, and
+``fallback_model``. Previously these were silently coerced or stringified
+(``verify_commands: 123`` dropped to the base commands, ``harness: {"a": 1}``
+became its repr, ``fallback_model: 123`` became "123", ``verify: "banana"``
+reached the task as a truthy string) instead of failing closed at parse time.
+They are also re-validated in ``resolve_round_spec`` so a programmatically
+built ``EndlessConfig`` cannot bypass the parser. Explicit ``null`` remains
+the documented unset sentinel: it still falls through repo > endless > defaults.
+
 Precedence now matches the rest of the registry: repo entry > endless level >
 defaults, and for the boundary: top-level > task-level > defaults.
 
@@ -515,6 +525,220 @@ class EndlessRepoPolicyValidationTests(unittest.TestCase):
                             state_dir=Path(tmp),
                             defaults=registry.defaults,
                         )
+
+
+class EndlessRepoOverrideValidationTests(unittest.TestCase):
+    """Repo entries override model/branch/harness/verify_commands/verify/fallback_model.
+
+    PRODUCT_QUICKSTART promises these repo entries override the endless level,
+    which in turn overrides defaults. Round 10 validates them at parse time so
+    malformed values fail closed instead of being silently coerced or
+    stringified (``verify_commands: 123`` used to drop to the base commands,
+    ``harness: {"a": 1}`` used to become its repr, ``fallback_model: 123``
+    became "123", ``verify: "banana"`` reached the task as a truthy string).
+
+    Boolean policy keys (``verify``/``commit_required``): explicit ``None`` is
+    unset, while ``False``/0 are values. Text and command overrides
+    (``model``/``branch``/``harness``/``fallback_model``/
+    ``verify_commands``): explicit ``None`` and empty strings/lists are unset
+    and fall through repo > endless > defaults; anything else malformed is an
+    error.
+    """
+
+    def _repo_registry(self, **repo_extra):
+        data = _endless_registry()
+        data["endless"]["repos"][0].update(repo_extra)
+        return data
+
+    def _policy_endless_registry(self, **repo_extra):
+        data = _endless_registry()
+        data.setdefault("defaults", {})
+        data["endless"].update(
+            {
+                "verify": False,
+                "commit_required": False,
+                "retries": 7,
+                "verify_commands": ["endless-cmd"],
+                "harness": "endless-harness",
+            }
+        )
+        data["endless"]["repos"][0].update(repo_extra)
+        return data
+
+    def test_repo_text_and_command_overrides_malformed_rejected_at_parse(self):
+        cases = {
+            "verify_commands": (
+                123,
+                True,
+                {"a": 1},
+                ["ok", {"a": 1}],
+                ["ok", ["nested"]],
+            ),
+            "harness": ({"a": 1}, [1], 123, True, False, ["other"]),
+            "fallback_model": ({"a": 1}, [1], 123, True, False),
+            "verify": ("banana", "yes please", 123, [], {}, ["one"]),
+            "model": ({"a": 1}, [1], 123, True, False),
+            "branch": ({"a": 1}, [1], 123, True, False),
+        }
+        for field, bad_values in cases.items():
+            for bad in bad_values:
+                with self.subTest(field=field, bad=repr(bad)):
+                    with self.assertRaises(ConfigError):
+                        _resolve(self._repo_registry(**{field: bad}))
+
+    def test_repo_text_and_command_overrides_valid_reach_spec(self):
+        _, spec = _resolve(
+            self._repo_registry(
+                verify_commands=["echo ok", "second"],
+                harness="other",
+                fallback_model="fb/m",
+                verify=False,
+                commit_required="off",
+                model="provider-b/model-b",
+                branch="feature",
+            ),
+            defaults={
+                "verify_commands": ["base-cmd"],
+                "harness": "defaults-harness",
+                "fallback_model": "defaults-fb",
+                "verify": True,
+                "commit_required": True,
+                "branch": "defaults-branch",
+            },
+        )
+        self.assertEqual(spec.verify_commands, ("echo ok", "second"))
+        self.assertEqual(spec.harness, "other")
+        self.assertEqual(spec.fallback_model, "fb/m")
+        self.assertFalse(spec.verify)
+        self.assertFalse(spec.commit_required)
+        self.assertEqual(spec.branch, "feature")
+        self.assertEqual(spec.model, "provider-b/model-b")
+
+    def test_repo_string_commands_and_unset_empty_values_fall_through(self):
+        _, spec = _resolve(
+            self._repo_registry(verify_commands="echo ok", harness="", fallback_model=""),
+            defaults={
+                "verify_commands": ["defaults-cmd"],
+                "harness": "defaults-harness",
+                "fallback_model": "defaults-fb",
+            },
+        )
+        self.assertEqual(spec.verify_commands, ("echo ok",))
+        # Empty text/list overrides mean "unset", so they fall through too.
+        self.assertEqual(spec.harness, "defaults-harness")
+        self.assertEqual(spec.fallback_model, "defaults-fb")
+        # An empty command list on the repo is unset as well, not "run nothing".
+        _, spec = _resolve(self._repo_registry(verify_commands=[]))
+        self.assertEqual(spec.verify_commands, ())
+
+    def test_repo_overrides_beat_endless_level(self):
+        _, spec = _resolve(
+            self._policy_endless_registry(
+                verify_commands=["repo-cmd"],
+                harness="repo-harness",
+                verify=True,
+                fallback_model="repo-fb",
+                branch="repo-branch",
+            ),
+            defaults={
+                "verify": True,
+                "verify_commands": ["defaults-cmd"],
+                "harness": "defaults-harness",
+                "fallback_model": "defaults-fb",
+                "branch": "defaults-branch",
+            },
+        )
+        self.assertEqual(spec.verify_commands, ("repo-cmd",))
+        self.assertEqual(spec.harness, "repo-harness")
+        self.assertTrue(spec.verify)
+        self.assertEqual(spec.fallback_model, "repo-fb")
+        self.assertEqual(spec.branch, "repo-branch")
+
+    def test_repo_null_falls_through_to_endless_then_defaults(self):
+        data = self._policy_endless_registry(
+            verify=None,
+            harness=None,
+            fallback_model=None,
+            verify_commands=None,
+        )
+        data["defaults"].update(
+            {
+                "verify": True,
+                "commit_required": True,
+                "retries": 3,
+                "verify_commands": ["defaults-cmd"],
+                "harness": "defaults-harness",
+                "fallback_model": "defaults-fb",
+                "branch": "defaults-branch",
+            }
+        )
+        # Endless levels exist for verify/harness/retries/verify_commands and
+        # beat defaults, but not the endless fallbacks that have no endless
+        # counterpart (fallback_model here).
+        _, spec = _resolve(data)
+        self.assertFalse(spec.verify)
+        self.assertFalse(spec.commit_required)
+        self.assertEqual(spec.retries, 7)
+        self.assertEqual(spec.verify_commands, ("endless-cmd",))
+        self.assertEqual(spec.harness, "endless-harness")
+        self.assertEqual(spec.fallback_model, "defaults-fb")
+        self.assertEqual(spec.branch, "defaults-branch")
+
+        # With no endless value either, repo null falls through to defaults.
+        _, spec = _resolve(self._repo_registry(verify=None, harness=None))
+        self.assertTrue(spec.verify)
+        self.assertEqual(spec.harness, None)
+
+    def test_programmatic_bad_repo_overrides_raise_in_resolve(self):
+        # Defense in depth: a programmatic EndlessConfig must not silently
+        # stringify or drop malformed repo overrides either.
+        cases = (
+            ("verify_commands", 123),
+            ("verify_commands", ["ok", {"a": 1}]),
+            ("harness", {"a": 1}),
+            ("fallback_model", 123),
+            ("verify", "banana"),
+            ("model", 123),
+            ("branch", 123),
+        )
+        for field, bad in cases:
+            registry = parse_registry_mapping(_endless_registry())
+            registry.endless.repos[0][field] = bad
+            with self.subTest(field=field, bad=repr(bad)):
+                with tempfile.TemporaryDirectory() as tmp:
+                    with self.assertRaises(ConfigError):
+                        resolve_round_spec(
+                            registry.endless,
+                            round_number=1,
+                            state_dir=Path(tmp),
+                            defaults=registry.defaults,
+                        )
+
+    def test_programmatic_good_repo_overrides_resolve(self):
+        registry = parse_registry_mapping(_endless_registry())
+        registry.endless.repos[0].update(
+            {
+                "verify_commands": ("endless-cmd",),
+                "harness": "repo-harness",
+                "fallback_model": "repo-fb",
+                "verify": False,
+                "model": "provider-b/model-b",
+                "branch": "feature",
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = resolve_round_spec(
+                registry.endless,
+                round_number=1,
+                state_dir=Path(tmp),
+                defaults=registry.defaults,
+            )
+        self.assertEqual(spec.verify_commands, ("endless-cmd",))
+        self.assertEqual(spec.harness, "repo-harness")
+        self.assertEqual(spec.fallback_model, "repo-fb")
+        self.assertFalse(spec.verify)
+        self.assertEqual(spec.model, "provider-b/model-b")
+        self.assertEqual(spec.branch, "feature")
 
 
 if __name__ == "__main__":
