@@ -315,6 +315,44 @@ def _mode_deltas(workspace: Path) -> dict[str, str]:
     return deltas
 
 
+def _index_mode_deltas(workspace: Path) -> dict[str, str]:
+    """Tracked paths whose *index* mode differs from HEAD.
+
+    ``git status`` compares the index with the worktree and hides modes, so a
+    mode-only change staged on top of an already-staged rename can leave the
+    rename status unchanged while the destination's executable bit moved.
+    Comparing the index with HEAD makes that staged mode delta part of the
+    fingerprint baseline instead of an invisible no-op.
+    """
+    completed = _git(workspace, "diff", "--cached", "--raw", "-z", "HEAD")
+    if completed.returncode != 0:
+        return {}
+    tokens = (completed.stdout or "").split("\0")
+    deltas: dict[str, str] = {}
+    index = 0
+    while index < len(tokens):
+        header = tokens[index]
+        index += 1
+        if not header.startswith(":"):
+            continue
+        parts = header[1:].split(" ")
+        if len(parts) < 5:
+            continue
+        old_mode, new_mode, _old_sha, _new_sha, status = parts[:5]
+        path = tokens[index] if index < len(tokens) else ""
+        index += 1
+        if status[0] in {"R", "C"}:
+            # Diff-vs-HEAD renames carry the source in the header and the
+            # destination in the following NUL token; key the delta by the
+            # path whose mode the index actually owns.
+            if index < len(tokens):
+                path = tokens[index]
+                index += 1
+        if old_mode != new_mode:
+            deltas[path] = f"{old_mode}->{new_mode}"
+    return deltas
+
+
 def _path_fingerprint(
     workspace: Path,
     path: str,
@@ -396,6 +434,9 @@ def _dirty_entries_with_renames(
         for path, delta in _mode_deltas(workspace).items():
             if path in entries:
                 entries[path] += f":mode:{delta}"
+        for path, delta in _index_mode_deltas(workspace).items():
+            if path in entries:
+                entries[path] += f":imode:{delta}"
     return entries, renames
 
 
@@ -605,12 +646,33 @@ def commit_verified_work(
             reason=branch_problem,
         )
     head = current_head(workspace)
+    exclude: list[Path | str] = []
+    if state_dir is not None:
+        exclude.append(Path(state_dir))
+    if active_policy.state_dir is not None:
+        exclude.append(Path(active_policy.state_dir))
     if head is not None and head != base_head:
-        return CommitResult(
-            commit_present=True,
-            sha=head,
-            reason="harness_commit_detected",
-        )
+        if base_head is None or pre_snapshot is None:
+            # The base is unknown (or no snapshot exists), so a HEAD move
+            # cannot be tied to this task; stay conservative and report the
+            # harness commit as the task's result.
+            return CommitResult(
+                commit_present=True,
+                sha=head,
+                reason="harness_commit_detected",
+            )
+        # A harness commit is evidence that the agent committed something, but
+        # not that it committed every task-owned path: `git commit -am` leaves
+        # new untracked files behind.  Commit those files on top instead of
+        # reporting success and dropping them.
+        if not task_produced_paths(
+            workspace, pre_snapshot, exclude_paths=tuple(exclude)
+        ):
+            return CommitResult(
+                commit_present=True,
+                sha=head,
+                reason="harness_commit_detected",
+            )
     unmerged = _git(workspace, "ls-files", "-u")
     if unmerged.returncode != 0:
         return CommitResult(
@@ -628,11 +690,6 @@ def commit_verified_work(
             sha=head,
             reason="no_changes_to_commit",
         )
-    exclude: list[Path | str] = []
-    if state_dir is not None:
-        exclude.append(Path(state_dir))
-    if active_policy.state_dir is not None:
-        exclude.append(Path(active_policy.state_dir))
     paths = task_produced_paths(
         workspace, pre_snapshot, exclude_paths=tuple(exclude)
     )
