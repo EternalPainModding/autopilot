@@ -412,10 +412,18 @@ def _parse_endless_retries(value: Any, field_name: str) -> int:
 
 
 def _model_for(
-    endless: EndlessConfig, repo_entry: Mapping[str, Any], theme_entry: Any, round_number: int
+    endless: EndlessConfig,
+    repo_entry: Mapping[str, Any],
+    theme_entry: Any,
+    round_number: int,
+    *,
+    endless_model: str | None,
 ) -> str | None:
     if isinstance(theme_entry, Mapping) and theme_entry.get("model"):
-        value = str(theme_entry["model"]).strip()
+        value = theme_entry["model"]
+        if not isinstance(value, str):
+            raise ConfigError("endless: theme model must be a string")
+        value = value.strip()
         if value:
             return value
     if repo_entry.get("model"):
@@ -428,7 +436,7 @@ def _model_for(
         value = str(candidate).strip() if candidate is not None else ""
         if value:
             return value
-    return endless.model
+    return endless_model
 
 
 def resolve_round_spec(
@@ -443,6 +451,16 @@ def resolve_round_spec(
     if not endless.repos:
         raise ValueError("endless: no repos configured")
     repo_entry = dict(endless.repos[(round_number - 1) % len(endless.repos)])
+    # Defense in depth for programmatic EndlessConfigs: endless-level model
+    # and harness must be strings (or unset); silently stringifying a mapping
+    # or list here would send the run to a bogus model/harness.
+    for field, value in (("model", endless.model), ("harness", endless.harness)):
+        if value is not None and not isinstance(value, str):
+            raise ConfigError(f"endless: {field} must be a string")
+    endless_model = endless.model.strip() or None if isinstance(endless.model, str) else None
+    endless_harness = (
+        endless.harness.strip() or None if isinstance(endless.harness, str) else None
+    )
     # Programmatic EndlessConfig defense in depth: normalise the repo-entry
     # overrides so malformed values fail closed before theme/model selection
     # (the YAML parser also validates them; explicit null/empty stays unset).
@@ -451,7 +469,16 @@ def resolve_round_spec(
             repo_entry[text_field] = _repo_optional_text(
                 repo_entry[text_field], f"endless: repo entry {text_field}"
             )
-    repo_raw = str(repo_entry.get("repo") or ".")
+    repo_raw = repo_entry.get("repo")
+    if repo_raw is None:
+        # Programmatic EndlessConfigs may omit it; parsed entries are required
+        # to carry a non-empty string here (see _parse_endless).
+        repo_raw = "."
+    elif not isinstance(repo_raw, str) or not repo_raw.strip():
+        raise ConfigError(
+            "endless: repo entry 'repo' must be a non-empty string "
+            f"(round {round_number})"
+        )
     repo_path = Path(repo_raw).expanduser()
     repo_str = str(repo_path)
     label = str(repo_entry.get("label") or repo_path.name or repo_str)
@@ -461,7 +488,13 @@ def resolve_round_spec(
         else None
     )
     theme_slug, theme_text = _theme_for(endless, repo_entry, round_number)
-    model = _model_for(endless, repo_entry, theme_entry, round_number)
+    model = _model_for(
+        endless,
+        repo_entry,
+        theme_entry,
+        round_number,
+        endless_model=endless_model,
+    )
     branch = _repo_setting(
         repo_entry,
         "branch",
@@ -472,7 +505,7 @@ def resolve_round_spec(
     harness = _repo_setting(
         repo_entry,
         "harness",
-        endless_value=endless.harness,
+        endless_value=endless_harness,
         default_value=defaults.harness,
         coerce=_repo_optional_text,
     )

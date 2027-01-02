@@ -37,6 +37,13 @@ the documented unset sentinel: it still falls through repo > endless > defaults.
 Precedence now matches the rest of the registry: repo entry > endless level >
 defaults, and for the boundary: top-level > task-level > defaults.
 
+Round 12 extended the fail-closed sweep to values that were silently
+stringified instead of validated: endless-level `model`/`harness` (mappings,
+lists, numbers, bools), each repo entry's `repo` path (numbers, bools,
+containers, empty/whitespace, and string entries that are empty/whitespace),
+and a per-theme `model`. Programmatic `EndlessConfig` resolution rejects the
+same values, so a programmatic config cannot bypass the parser.
+
 Plan section: 4 (registry format, defaults, stop_after boundary, endless).
 """
 
@@ -47,6 +54,7 @@ import math
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 _SRC = str(Path(__file__).resolve().parents[1])
@@ -739,6 +747,94 @@ class EndlessRepoOverrideValidationTests(unittest.TestCase):
         self.assertFalse(spec.verify)
         self.assertEqual(spec.model, "provider-b/model-b")
         self.assertEqual(spec.branch, "feature")
+
+
+class EndlessLevelTextValidationTests(unittest.TestCase):
+    """Endless-level text values and repo/theme paths must not be stringified.
+
+    Previously ``endless.model: {bad: shape}`` became the literal
+    ``"{'bad': 'shape'}"`` (or a numeric id), ``endless.harness: [x]`` became
+    its repr, a repo entry with a numeric/absent ``repo`` resolved to that
+    repr or to the current directory, and a theme's numeric model was
+    stringified. All of those are configuration errors (exit 2) now, matching
+    the fail-closed rule for the other endless repo overrides.
+    """
+
+    def test_endless_level_model_must_be_a_string(self):
+        for bad in ({"a": 1}, [1], 123, 1.5, True, False):
+            with self.subTest(bad=repr(bad)):
+                with self.assertRaises(ConfigError):
+                    _resolve(_endless_registry(model=bad))
+        # A valid model still reaches the spec.
+        _, spec = _resolve(_endless_registry(model="provider-a/model-a"))
+        self.assertEqual(spec.model, "provider-a/model-a")
+
+    def test_endless_level_harness_must_be_a_string(self):
+        for bad in ({"a": 1}, [1], 123, 1.5, True, False):
+            with self.subTest(bad=repr(bad)):
+                with self.assertRaises(ConfigError):
+                    _resolve(_endless_registry(harness=bad))
+        _, spec = _resolve(_endless_registry(harness="stub"))
+        self.assertEqual(spec.harness, "stub")
+        # An empty harness is the documented unset sentinel.
+        _, spec = _resolve(_endless_registry(harness=""))
+        self.assertIsNone(spec.harness)
+
+    def test_repo_entry_path_must_be_non_empty_string(self):
+        for bad in (12345, True, False, [], {}, [".", "."], {"path": "."}, ""):
+            with self.subTest(bad=repr(bad)):
+                data = _endless_registry()
+                data["endless"]["repos"][0]["repo"] = bad
+                with self.assertRaises(ConfigError):
+                    _resolve(data)
+        # String repo entries are accepted but reject empty/whitespace values.
+        for bad in ("", "   "):
+            with self.subTest(bad=repr(bad)):
+                data = _endless_registry()
+                data["endless"]["repos"] = [bad]
+                with self.assertRaises(ConfigError):
+                    _resolve(data)
+        # A valid path is trimmed at parse and reaches the spec.
+        data = _endless_registry()
+        data["endless"]["repos"][0]["repo"] = " ./sub "
+        _, spec = _resolve(data)
+        self.assertEqual(Path(spec.repo), Path("./sub").expanduser())
+
+    def test_programmatic_endless_model_and_harness_must_be_strings(self):
+        for field, bad in (("model", {"a": 1}), ("harness", [1])):
+            with self.subTest(field=field, bad=repr(bad)):
+                registry = parse_registry_mapping(_endless_registry())
+                endless = replace(registry.endless, **{field: bad})
+                with tempfile.TemporaryDirectory() as tmp:
+                    with self.assertRaises(ConfigError):
+                        resolve_round_spec(
+                            endless,
+                            round_number=1,
+                            state_dir=Path(tmp),
+                            defaults=registry.defaults,
+                        )
+
+    def test_programmatic_repo_path_must_be_string(self):
+        registry = parse_registry_mapping(_endless_registry())
+        registry.endless.repos[0]["repo"] = 12345
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ConfigError):
+                resolve_round_spec(
+                    registry.endless,
+                    round_number=1,
+                    state_dir=Path(tmp),
+                    defaults=registry.defaults,
+                )
+
+    def test_theme_model_must_be_a_string(self):
+        data = _endless_registry(themes=[{"slug": "dark", "model": 123}])
+        with self.assertRaises(ConfigError):
+            _resolve(data)
+        # A valid theme model still wins and reaches the spec.
+        _, spec = _resolve(
+            _endless_registry(themes=[{"slug": "dark", "model": "provider-x/x"}])
+        )
+        self.assertEqual(spec.model, "provider-x/x")
 
 
 if __name__ == "__main__":

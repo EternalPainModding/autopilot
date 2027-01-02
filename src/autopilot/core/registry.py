@@ -578,7 +578,15 @@ def _parse_endless(raw: Any) -> EndlessConfig:
     if not isinstance(raw, Mapping):
         raise ConfigError("registry 'endless' must be a mapping")
     enabled = _as_bool(raw.get("enabled", False), "endless: enabled")
-    model = str(raw.get("model") or "").strip() or None
+    raw_model = raw.get("model")
+    if raw_model is None:
+        model = None
+    elif not isinstance(raw_model, str):
+        # A mapping, list, or number there is not a model id; silently
+        # stringifying it would send the endless phase to a bogus model.
+        raise ConfigError("endless: model must be a string")
+    else:
+        model = raw_model.strip() or None
     repos_raw = raw.get("repos") or []
     if isinstance(repos_raw, str):
         repos_raw = [repos_raw]
@@ -587,9 +595,22 @@ def _parse_endless(raw: Any) -> EndlessConfig:
     repos: list[dict[str, Any]] = []
     for index, item in enumerate(repos_raw):
         if isinstance(item, str):
-            repos.append({"repo": item})
+            if not item.strip():
+                raise ConfigError(
+                    "endless: repos entries must be non-empty strings"
+                )
+            repos.append({"repo": item.strip()})
         elif isinstance(item, Mapping):
             repo_entry = {str(k): v for k, v in item.items()}
+            repo_path = repo_entry.get("repo")
+            if not isinstance(repo_path, str) or not repo_path.strip():
+                # The path is not an override with a lower tier to fall back
+                # to: an absent, empty, or non-string entry would silently
+                # resolve to "." or to a repr string.
+                raise ConfigError(
+                    "endless: repo entries must define a non-empty string 'repo'"
+                )
+            repo_entry["repo"] = repo_path.strip()
             if "stall_policy" in repo_entry:
                 repo_entry["stall_policy"] = _validate_stall_policy(
                     repo_entry.get("stall_policy"), "endless: repo stall_policy"
@@ -700,7 +721,12 @@ def _parse_endless(raw: Any) -> EndlessConfig:
         if isinstance(item, str):
             themes.append(item.strip())
         elif isinstance(item, Mapping):
-            themes.append({str(k): v for k, v in item.items()})
+            theme_entry = {str(k): v for k, v in item.items()}
+            if theme_entry.get("model") is not None and not isinstance(
+                theme_entry["model"], str
+            ):
+                raise ConfigError("endless: each theme model must be a string")
+            themes.append(theme_entry)
         else:
             raise ConfigError("endless: each theme must be a string or mapping")
     max_fail = _as_optional_int(
@@ -724,9 +750,13 @@ def _parse_endless(raw: Any) -> EndlessConfig:
     max_rounds = _as_optional_int(
         raw.get("max_rounds", 0), "endless: max_rounds", minimum=0
     )
-    harness = raw.get("harness")
-    if harness is not None:
-        harness = str(harness).strip() or None
+    raw_harness = raw.get("harness")
+    if raw_harness is None:
+        harness = None
+    elif not isinstance(raw_harness, str):
+        raise ConfigError("endless: harness must be a string")
+    else:
+        harness = raw_harness.strip() or None
     verify_commands = _as_string_list(
         raw.get("verify_commands"), "verify_commands", "endless"
     )
