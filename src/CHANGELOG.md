@@ -298,6 +298,14 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
   strings are unchanged. Defaults `stop_after` accepts a string or integer task
   id (unquoted numeric ids keep working) but rejects booleans/containers/floats;
   it previously stringified those into bogus boundaries.
+- **Pre-existing index entries with newline characters stay in the index:**
+  the pre-task index marker joined paths with newlines and split them back on
+  parse, so a pre-existing staged-then-deleted entry whose name contained a
+  newline was mistaken for a task ghost and reset from the index even though
+  the task never introduced it. The marker is now newline-safe (JSON array,
+  with legacy newline-form markers still parsing), and a regression pins a
+  ghost named `line\nname.txt` surviving the commit while only the task's own
+  file reaches HEAD.
 
 ### Tests
 
@@ -360,6 +368,12 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
   falling through to the endless/defaults setting, programmatic configs
   failing closed in `resolve_round_spec`, and a health pin that a persisted
   state `stop_reason` wins over the STOP file reason).
+
+- Commit-newline regression: a pre-existing staged-then-deleted index entry
+  whose path contains a newline is preserved in the index (not reset as a task
+  ghost) when the task commits its own changes, and the commit contains only
+  the task's file; the new marker encoding is verified failing on the old
+  newline-joined marker. Full suite: 559 tests, OK, zero skips.
 
 ## [0.2.1] — 2027-01-01
 
