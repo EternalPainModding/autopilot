@@ -89,6 +89,39 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
   variable (exit `2`), consistent with the module's other strict parsers;
   `0`/`1`, `true`/`false`, `yes`/`no`, `on`/`off` (case-insensitive) and
   empty/unset remain accepted.
+- **Live runs between endless rounds or batch tasks no longer read as idle:**
+  the supervisor persists `status="running"` with `current_task=None` and
+  `running=False` while it is between tasks or endless rounds, and TUI,
+  headless summary, and health projected that as idle (or dropped the active
+  task). A shared `resolved_status()` now decides liveness from active task
+  rows, the live `running` flag, or the explicit status, so all read-only
+  projections agree; `current_task_id()` also nulls the task when STOP is
+  requested so a delayed status write cannot expose it.
+- **Watchdog trusted any live PID as the leader and returned pre-repair
+  health:** an unrelated recycled PID without valid start ticks masked a dead
+  supervisor, and after clearing a stale PID the reported check still showed
+  the degraded state it had just fixed. Valid PID entries must still match
+  start ticks; when they do not, the `supervisor.lock` flock (held for the
+  supervisor's whole run, released by the kernel on exit) is the leadership
+  proof. While the lock is held, orphan cleanup and stale-task requeue are
+  skipped so live work is neither killed nor duplicated, and `fix()` returns
+  a recomputed check so the report reflects the post-repair state.
+- **Commits left stale index entries for pre-existing files:** a file that
+  was staged in the index before the task and deleted during it kept an
+  `AD` ghost while a task-introduced file that was staged and deleted was
+  sometimes treated as pre-existing. The pre-task snapshot now includes the
+  index path set, so ghost cleanup drops only task-introduced entries and
+  pre-existing index entries are preserved even when the worktree copy is
+  gone.
+
+- **Status projection and watchdog/command regressions:** expanded-glyph style
+  span remapping, resolved status parity across TUI/headless/health (including
+  STOP precedence and between-round liveness), unverifiable PID entries being
+  treated as non-leaders unless the lock is held, fix() clearing an
+  unverifiable live PID without restarting, cleanup/requeue suppression while
+  the leader lock is held, post-repair health reporting, the
+  task-introduced-vs-pre-existing index ghost distinction, and the updated
+  TUI parity PID fixture.
 
 ### Tests
 
