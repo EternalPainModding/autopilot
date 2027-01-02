@@ -1,0 +1,32 @@
+version: 2
+
+defaults:
+  repo: /opt/data/projects/autopilot-endless
+  branch: experimental
+  model: nous/upstage/solar-mini-4-5:free
+  fallback_model: solar-free-low
+  harness: opencode
+  commit_required: true
+
+endless:
+  enabled: true
+  model: nous/upstage/solar-mini-4-5:free
+  fallback_model: solar-free-low
+  models:
+    - solar-free-low
+  harness: opencode
+  repos:
+    - /opt/data/projects/autopilot-endless
+  themes:
+    - "Prioritize Autopilot itself (this repository). Fix ONLY real, reproducible bugs and failing edge cases (wrong behavior, data loss, corrupted state, cost/security leaks) with small, verified, committed changes plus regression tests. Do NOT add new config-validation gates or defensive fail-closed checks for hypothetical inputs unless they fix a demonstrated bug. Keep doc churn minimal: no per-commit test-count rewrites unless counts actually changed. No large rewrites, no new hard dependencies."
+    - "PRIORITY PORT from v0.1: add a hard per-attempt wall-clock timeout (task_timeout_seconds) with process-group kill. Reference implementation: /opt/data/projects/autopilot-v01/queue/queue_v2.py lines 1041 (_terminate_group), 1095 (_run_task_with_watchdog), 1176 (_task_limits) and its queue/README.md section 'Hang protection'. In v0.2.1: per-task + defaults + endless override (0/None = off, default off), positive seconds validated fail-closed (config error exit 2), on expiry terminate the harness process group (SIGTERM then SIGKILL after a short grace), classify as its own failure kind 'timeout' (not fallback-eligible? decide: fallback-eligible like stall only if documented), ledger event, regression tests (fake harness sleeping past a tiny timeout, process-group children die, config validation). Semantics only — do not copy dict-based v0.1 code; adapt to Task/Supervisor/Queue status machine. See also /opt/data/autopilot/V01_KNOWLEDGE.md. If this is already implemented, fall back to the general theme above."
+
+  max_consecutive_failures: 999999
+  sleep_seconds: 20
+  snapshot_before_start: true
+  check_progress: true
+  verify_commands:
+    - "cd /opt/data/projects/autopilot-endless && ./bin/autopilot-check"
+  commit_required: true
+
+tasks: []
