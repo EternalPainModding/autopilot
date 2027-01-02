@@ -174,6 +174,13 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
   Endless-level `stall_seconds`/`stall_windows` are validated at load time
   (finite number >= 0 / integer >= 1), so malformed values fail closed with
   exit `2` instead of being silently coerced per round.
+- **Endless repo entries honor `stall_action`:** the endless block and repo
+  entries were documented as accepting `stall_policy`/`stall_action`, but
+  `resolve_round_spec` read only `stall_policy` from a repo entry, so a
+  repo-level alias silently fell back to the endless/defaults policy and an
+  invalid value was not rejected. Repo entries now validate `stall_action` at
+  parse time and resolve it under the same repo > endless > defaults
+  precedence, with an explicit repo `stall_policy` still winning.
 
 - **Status projection and watchdog/command regressions:** expanded-glyph style
   span remapping, resolved status parity across TUI/headless/health (including
@@ -229,7 +236,10 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
   `defaults.stop_after` fallback with top-level/task precedence, unknown-id
   and blank handling, `Queue.from_registry` picking the boundary up,
   malformed endless stall values failing closed at parse time, and a fuzz
-  sweep proving no unhandled exceptions).
+  sweep proving no unhandled exceptions), plus repo-level `stall_action`
+  reaching the endless round spec (with explicit repo `stall_policy` still
+  winning and invalid aliases failing closed at parse instead of silently
+  falling back).
 
 ## [0.2.1] — 2027-01-01
 
