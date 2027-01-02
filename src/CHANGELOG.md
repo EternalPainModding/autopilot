@@ -161,6 +161,19 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
   recovery), or a resumed task carrying an old stop stamp, showed up as
   broken. The section now lists only tasks whose state is actually
   `failed`/`blocked`/`stalled`.
+- **Endless/defaults stall and stop_after settings are no longer silently
+  ignored:** endless-level `stall_policy`/`stall_action` were validated at
+  load time but never reached the round spec, and endless-level
+  `stall_seconds`/`stall_windows`, `defaults.stall_action`, and
+  `defaults.stop_after` were dropped without a word. Stall settings now
+  resolve repo entry > endless level > defaults (the precedence already used
+  for `verify_commands`/`harness`/`retries`); `defaults.stall_action` is an
+  alias for `defaults.stall_policy` (an explicit `stall_policy` wins); and
+  `defaults.stop_after` is the lowest-precedence boundary source (after the
+  top-level and task-level values), still validated against known task ids.
+  Endless-level `stall_seconds`/`stall_windows` are validated at load time
+  (finite number >= 0 / integer >= 1), so malformed values fail closed with
+  exit `2` instead of being silently coerced per round.
 
 - **Status projection and watchdog/command regressions:** expanded-glyph style
   span remapping, resolved status parity across TUI/headless/health (including
@@ -208,7 +221,15 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
   error records survive; an end-to-end run proves a fail-fast task is not
   re-run — no second paid harness attempt — after an operator STOP and
   resume; and the Status view failures section excludes ready/done tasks
-  that carry a `last_error`).
+  that carry a `last_error`), plus endless/defaults stall and boundary
+  semantics (endless-level `stall_policy`/`stall_action`/`stall_seconds`/
+  `stall_windows` reaching the round spec with repo > endless > defaults
+  precedence, `stall_seconds: 0` honored instead of replaced by the default,
+  `defaults.stall_action` aliasing with explicit-policy precedence,
+  `defaults.stop_after` fallback with top-level/task precedence, unknown-id
+  and blank handling, `Queue.from_registry` picking the boundary up,
+  malformed endless stall values failing closed at parse time, and a fuzz
+  sweep proving no unhandled exceptions).
 
 ## [0.2.1] — 2027-01-01
 

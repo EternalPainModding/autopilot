@@ -145,10 +145,14 @@ Key fields:
   smoke/test adapter), or a harness extension adapter name. There is no
   `prime-agent` adapter.
 - `stop_after` — boundary task id; after that task reaches a terminal state the
-  batch ends cleanly before any endless phase.
+  batch ends cleanly before any endless phase. It may be set at the top
+  level, on a task, or in `defaults` (the lowest-precedence fallback); an id
+  that matches no task is a configuration error.
 - `stall_seconds` — activity-window length (not a total runtime limit; `0`
   disables detection), with `stall_policy` (`stop_process_group`, `wait`,
-  `checkpoint_request`, `end_run`) and `stall_windows`.
+  `checkpoint_request`, `end_run`) and `stall_windows`. Tasks and `defaults`
+  both accept them; `defaults.stall_action` is an alias for
+  `defaults.stall_policy` (an explicit `stall_policy` wins).
 - `verify_timeout_seconds` — per-command verification budget (default 3600).
   It is independent of `stall_seconds`: a small stall window must not kill a
   legitimate slow verification, and `stall_seconds: 0` disables only stall
@@ -156,7 +160,10 @@ Key fields:
 - `lease_seconds` — lease expiry for crash/stale-lease recovery.
 - `endless` — optional block with `enabled`, `model`, `repos`,
   `max_consecutive_failures`, `sleep_seconds`, `themes`,
-  `snapshot_before_start`, `check_progress`, `max_rounds`.
+  `snapshot_before_start`, `check_progress`, `max_rounds`. Repo entries and
+  the endless block also accept `stall_seconds`, `stall_policy`/`stall_action`,
+  and `stall_windows`; they resolve repo entry > endless level > defaults for
+  every endless round, and malformed values are configuration errors.
 
 Git safety: commits are created on the task branch and stage only paths
 changed/created by the task; pre-existing dirty/untracked files are left
@@ -241,4 +248,4 @@ PYTHONPATH=src .venv/bin/python -m unittest discover -s src/tests
 config, unit suite, CLI smoke, state assertions, watchdog, health endpoint,
 console entry point, TUI snapshot, and install dry-run all pass. Users and CI
 run the same gate. A system Python without Textual skips the optional Textual
-tests (21 skips); use `.venv/bin/python` for the full zero-skip suite.
+tests (23 skips); use `.venv/bin/python` for the full zero-skip suite.

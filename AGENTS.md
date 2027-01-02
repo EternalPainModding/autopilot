@@ -122,9 +122,9 @@ bin/autopilot-check                  # or: autopilot check --root .
   PYTHONPATH=src .venv/bin/python -m unittest discover -s src/tests
   ```
 
-- Current count: **462 tests** (`Ran 462 tests ... OK with the pinned deps in
+- Current count: **486 tests** (`Ran 486 tests ... OK with the pinned deps in
   `.venv`, zero skips). A system Python without Textual skips the optional
-  Textual tests (21 skips); use `.venv/bin/python` for the full zero-skip
+  Textual tests (23 skips); use `.venv/bin/python` for the full zero-skip
   suite.
 - Run the full release gate after changes: `bin/autopilot-check`.
 - CI (`.github/workflows/ci.yml`) installs from the hashed lock and runs

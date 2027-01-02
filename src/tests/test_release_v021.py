@@ -1456,7 +1456,7 @@ class DocsAndHygieneTests(unittest.TestCase):
         self.assertIn(
             ".venv/bin/python -m unittest discover -s src/tests", agents
         )
-        self.assertIn("21", agents)
+        self.assertIn("23", agents)
         self.assertIn("skips", agents)
         self.assertIn("AUTOPILOT_ALLOW_PROTECTED_BRANCH", agents)
         self.assertIn("retry", agents)
