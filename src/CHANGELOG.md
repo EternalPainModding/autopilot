@@ -81,6 +81,15 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
   of non-empty strings; empty/null unset) and endless `fallback_model`
   (non-empty string; null unset), and `resolve_round_spec` revalidates both
   for programmatic configs; malformed values exit `2` before any paid round.
+- **A crash between the boundary ledger writes dropped the stop-after outcome:**
+  the runner writes `stop_after_reached` immediately before the paired `stop`,
+  but `rebuild_state_from_ledger` ignored that event kind, so a watchdog rebuild
+  after a crash in that window produced a state with no `stop_reason` (observed
+  as `partial_failure`) instead of `stopped_after_boundary`. The rebuild now
+  records the boundary reason and a later `stop` still overrides it. Covered by
+  `src/tests/test_state_recovery.py` (2 unit tests) and
+  `src/tests/test_supervisor_headless.py::StopAfterBoundaryRebuildTests`
+  (real runner crash window + watchdog-style rebuild).
 ### TUI
 
 - **Free-form text is terminal-safe and layout-stable:** queue, ledger,
