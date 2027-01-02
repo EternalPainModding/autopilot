@@ -22,7 +22,7 @@ from autopilot.core.ledger import Ledger
 from autopilot.core.models import Task, TaskState
 from autopilot.core.policy import Policy
 from autopilot.core.queue import Queue
-from autopilot.core.state import StateStore
+from autopilot.core.state import StateStore, rebuild_state_from_ledger
 from autopilot.harness.adapter import (
     HarnessAdapter,
     HarnessEvent,
@@ -715,6 +715,91 @@ class SupervisorCommitTests(unittest.TestCase):
             self.assertNotIn("completed", kinds)
             state = json.loads(store.state_path.read_text(encoding="utf-8"))
             self.assertEqual(state["tasks"][0]["state"], "verified")
+
+
+class _CrashAfterStopAfterReached(Supervisor):
+    """Simulates a crash between the paired boundary ledger writes."""
+
+    def _ledger(self, kind, task_id=None, **fields):
+        super()._ledger(kind, task_id=task_id, **fields)
+        if kind == "stop_after_reached":
+            raise RuntimeError(
+                "simulated crash between paired ledger writes"
+            )
+
+
+class StopAfterBoundaryRebuildTests(unittest.TestCase):
+    def test_crash_between_boundary_writes_rebuilds_stopped_after_boundary(self):
+        # Regression: runners persist ``stop_after_reached`` before the paired
+        # ``stop``; if the process dies in that window, watchdog rebuild must
+        # still classify the run as ``stopped_after_boundary`` instead of
+        # silently dropping the boundary outcome.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            repo.mkdir()
+            tasks = [
+                Task(
+                    id="t1",
+                    title="one",
+                    model="provider-a/model-a",
+                    commit_required=False,
+                    verify=False,
+                    repo=str(repo),
+                ),
+                Task(
+                    id="t2",
+                    title="two",
+                    model="provider-a/model-a",
+                    commit_required=False,
+                    verify=False,
+                    repo=str(repo),
+                ),
+                Task(
+                    id="t3",
+                    title="three",
+                    model="provider-a/model-a",
+                    commit_required=False,
+                    verify=False,
+                    repo=str(repo),
+                ),
+            ]
+            store = StateStore(tmp_path / "state")
+            ledger = Ledger(store.ledger_path)
+            queue = Queue(tasks, ledger=ledger, stop_after="t2")
+            supervisor = _CrashAfterStopAfterReached(
+                queue,
+                store,
+                ledger,
+                Policy(state_dir=store.state_dir),
+                harness_factory=lambda task: FakeHarness(
+                    lambda task, workspace: HarnessResult(
+                        completed=True, summary="ok"
+                    )
+                ),
+                poll_interval_s=0.01,
+            )
+            with self.assertRaises(RuntimeError):
+                supervisor.run()
+
+            kinds = _ledger_kinds(ledger)
+            self.assertIn("stop_after_reached", kinds)
+            self.assertNotIn("stop", kinds)  # crash before the paired stop
+
+            rebuilt = rebuild_state_from_ledger(ledger.read_all())
+            self.assertEqual(rebuilt["stop_reason"], "stop_after:t2")
+            self.assertEqual(rebuilt["status"], "stopped_after_boundary")
+            self.assertEqual(
+                next(t["state"] for t in rebuilt["tasks"] if t["id"] == "t1"),
+                "done",
+            )
+
+            # Watchdog recovery path: rebuild from the ledger and rewrite it.
+            rebuilt_live = store.rebuild_from_ledger()
+            self.assertEqual(rebuilt_live["status"], "stopped_after_boundary")
+            saved = json.loads(store.state_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["status"], "stopped_after_boundary")
+            self.assertEqual(saved["stop_reason"], "stop_after:t2")
 
 
 if __name__ == "__main__":

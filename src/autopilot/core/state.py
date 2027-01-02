@@ -434,6 +434,15 @@ def rebuild_state_from_ledger(
             entry = ensure(str(task_id))
             if event.get("reason"):
                 entry["last_error"] = str(event["reason"])
+        elif kind == "stop_after_reached":
+            # The runner writes this immediately before the paired ``stop``.
+            # If the process crashes between the two writes, a rebuild must
+            # still recover the boundary run; a later ``stop`` (for example an
+            # operator STOP) overrides this value, so recording it first is
+            # safe. The reason mirrors what ``stop`` would carry.
+            reason = event.get("reason")
+            if reason:
+                stop_reason = str(reason)
         elif kind == "stop":
             reason = event.get("reason")
             if reason:

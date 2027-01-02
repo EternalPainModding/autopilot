@@ -21,6 +21,7 @@ from autopilot.core.ledger import Ledger, cost_summary
 from autopilot.core.state import (
     StateStore,
     rebuild_state_from_ledger,
+    resolved_status,
     sanitize_state,
 )
 
@@ -198,6 +199,41 @@ class LedgerRebuildTests(unittest.TestCase):
             saved = json.loads(store.state_path.read_text(encoding="utf-8"))
             self.assertEqual(saved["tasks"], rebuilt["tasks"])
             self.assertEqual(saved["stop_reason"], "operator stop")
+
+    def test_rebuild_honors_stop_after_reached_without_following_stop(self):
+        # Crash window: runner writes ``stop_after_reached`` before the paired
+        # ``stop``; a rebuild must not lose the boundary outcome.
+        events = [
+            {"kind": "start", "task_id": "t1", "attempt": 1, "model": "m"},
+            {"kind": "completed", "task_id": "t1", "attempt": 1, "model": "m"},
+            {
+                "kind": "stop_after_reached",
+                "task_id": "t2",
+                "reason": "stop_after:t2",
+            },
+        ]
+        state = rebuild_state_from_ledger(events)
+        self.assertEqual(state["stop_reason"], "stop_after:t2")
+        self.assertEqual(state["status"], "stopped_after_boundary")
+        self.assertEqual(
+            resolved_status(state), "stopped_after_boundary"
+        )
+        by_id = {task["id"]: task for task in state["tasks"]}
+        self.assertEqual(by_id["t1"]["state"], "done")
+
+    def test_rebuild_later_stop_overrides_stop_after_reached(self):
+        # The runner's durable ``stop`` must still win when it exists.
+        events = [
+            {
+                "kind": "stop_after_reached",
+                "task_id": "t2",
+                "reason": "stop_after:t2",
+            },
+            {"kind": "stop", "reason": "operator stop"},
+        ]
+        state = rebuild_state_from_ledger(events)
+        self.assertEqual(state["stop_reason"], "operator stop")
+        self.assertEqual(state["status"], "stopped")
 
 
 if __name__ == "__main__":
