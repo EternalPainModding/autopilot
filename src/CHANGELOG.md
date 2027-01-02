@@ -268,6 +268,37 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
   task-introduced-vs-pre-existing index ghost distinction, and the updated
   TUI parity PID fixture.
 
+- **Commit attribution cannot absorb pre-existing staged work:** the pre-task
+  snapshot recorded porcelain status plus index paths, so a file that was
+  untracked (or dirty-but-unstaged) before the task and was merely staged by a
+  harness running `git add -A` looked task-produced and entered the commit
+  pathspec. The snapshot now also records a content/mode signature per path; a
+  path present before the task with unchanged worktree content and mode is
+  treated as pre-existing, stays out of the commit, and remains staged/indexed
+  as before. Genuinely new or changed task files still commit. This closes the
+  gap where a task commit could include unrelated user work next to real task
+  changes.
+- **Secrets no longer leak through public provider/profile projections:** public
+  projections overlaid raw `{env:...}` templates only at the top level and
+  looked up raw entries by their unresolved name. A provider named with a
+  placeholder, or profile `params`/`chat_template_kwargs` (and `fallback`)
+  values nested in mappings/lists, could therefore persist resolved secrets
+  (such as a token embedded in `base_url`) into `state.json`/TUI output. Raw
+  entries are now matched by resolved name and masking is recursive, keeping
+  every `{env:...}` template while non-placeholder values stay resolved.
+  `compatibility_notes` is validated as a string (previously stringified,
+  which could bake a resolved secret into the projection); non-string values
+  now raise `ConfigError`.
+- **Text settings fail closed instead of being stringified:** defaults/task
+  `model`, `repo`, `branch`, `fallback_model`, and `harness` were passed
+  through `str()`/used raw, so `model: [m1, m2]` became `"['m1', 'm2']"`,
+  `harness: 7` became `"7"`, and booleans/numbers/mappings/sequences were
+  silently coerced. These fields now require strings at defaults and task parse
+  time (empty string stays unset), while string values and numeric-looking
+  strings are unchanged. Defaults `stop_after` accepts a string or integer task
+  id (unquoted numeric ids keep working) but rejects booleans/containers/floats;
+  it previously stringified those into bogus boundaries.
+
 ### Tests
 
 - Regression coverage for the endless cost-cap `stop_reason` invariant, TUI
