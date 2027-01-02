@@ -641,6 +641,51 @@ class EndlessProgrammaticStallPolicyTests(unittest.TestCase):
                         _resolve(data)
 
 
+class EndlessProgrammaticExtraTypeTests(unittest.TestCase):
+    """Round 20: non-mapping programmatic ``extra`` must fail closed.
+
+    ``resolve_round_spec`` read its stall overrides through a coerced copy of
+    ``extra`` while ``_resolve_endless_models`` indexed ``extra`` directly, so
+    a non-mapping object raised a bare TypeError while a string/list could
+    silently drop endless-level models or treat arbitrary list items as keys.
+    Parsed configs always carry a mapping; programmatic configs now hit one
+    fail-closed check before any override is read, and valid mappings still
+    resolve the models rotation and stall policy.
+    """
+
+    def _programmatic(self, extra):
+        return EndlessConfig(
+            enabled=True,
+            model="base-m",
+            repos=({"repo": "."},),
+            extra=extra,
+        )
+
+    def test_non_mapping_extra_rejected_with_actionable_error(self):
+        for bad in (5, False, "oops", ["models"], None, object()):
+            with self.subTest(extra=repr(bad)):
+                with tempfile.TemporaryDirectory() as tmp:
+                    with self.assertRaises(ConfigError) as ctx:
+                        resolve_round_spec(
+                            self._programmatic(bad),
+                            round_number=1,
+                            state_dir=Path(tmp),
+                        )
+                    self.assertIn("extra", str(ctx.exception))
+
+    def test_mapping_extra_still_resolves_models_and_stall_policy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = resolve_round_spec(
+                self._programmatic(
+                    extra={"models": ["p1", "p2"], "stall_policy": "wait"}
+                ),
+                round_number=2,
+                state_dir=Path(tmp),
+            )
+        self.assertEqual(spec.model, "p2")
+        self.assertEqual(spec.stall_policy, "wait")
+
+
 class EndlessRepoOverrideValidationTests(unittest.TestCase):
     """Repo entries override model/branch/harness/verify_commands/verify/fallback_model.
 

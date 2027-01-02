@@ -491,11 +491,13 @@ def _model_for(
     return endless_model
 
 
-def _resolve_endless_models(endless: EndlessConfig) -> tuple[str, ...] | None:
-    """Validate/read the endless-level model rotation from parsed config."""
-    if "models" not in endless.extra:
+def _resolve_endless_models(
+    endless_extra: Mapping[str, Any],
+) -> tuple[str, ...] | None:
+    """Validate/read the endless-level model rotation from mapping extras."""
+    if "models" not in endless_extra:
         return None
-    return parse_endless_models(endless.extra["models"], "endless: models")
+    return parse_endless_models(endless_extra["models"], "endless: models")
 
 
 def resolve_round_spec(
@@ -510,6 +512,16 @@ def resolve_round_spec(
     if not endless.repos:
         raise ValueError("endless: no repos configured")
     repo_entry = dict(endless.repos[(round_number - 1) % len(endless.repos)])
+    # Programmatic EndlessConfigs bypass the YAML parser, so their ``extra``
+    # must still be a mapping. A non-mapping either raises a bare TypeError or
+    # is silently ignored for endless-level models/stall overrides, so fail
+    # closed here with the same ConfigError the parser produces for malformed
+    # registry values.
+    if not isinstance(endless.extra, Mapping):
+        raise ConfigError(
+            "endless: extra must be a mapping of override names to values"
+        )
+    endless_extra = endless.extra
     # Defense in depth for programmatic EndlessConfigs: endless-level model
     # and harness must be strings (or unset); silently stringifying a mapping
     # or list here would send the run to a bogus model/harness.
@@ -541,7 +553,7 @@ def resolve_round_spec(
     repo_path = Path(repo_raw).expanduser()
     repo_str = str(repo_path)
     label = str(repo_entry.get("label") or repo_path.name or repo_str)
-    endless_models = _resolve_endless_models(endless)
+    endless_models = _resolve_endless_models(endless_extra)
     theme_entry = (
         endless.themes[(round_number - 1) % len(endless.themes)]
         if endless.themes
@@ -600,7 +612,6 @@ def resolve_round_spec(
     # Stall settings resolve repo entry > endless level > defaults, matching
     # the precedence used for verify_commands/harness/retries. The endless
     # level lives in EndlessConfig.extra (validated at parse time).
-    endless_extra = endless.extra if isinstance(endless.extra, Mapping) else {}
     stall_seconds = _repo_setting(
         repo_entry,
         "stall_seconds",
