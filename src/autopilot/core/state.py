@@ -434,6 +434,14 @@ def rebuild_state_from_ledger(
             entry = ensure(str(task_id))
             if event.get("reason"):
                 entry["last_error"] = str(event["reason"])
+        elif kind in {"cost_blocked", "cost_stop"} and task_id:
+            # A run-level spend cap is breached either before the claim or
+            # after a harness attempt. The runner saves ``cost_stopped`` with
+            # the run reason ``cost_cap:<task>`` but does not write a paired
+            # ``stop`` event (round 33: crash/rebuild otherwise loses the
+            # terminal reason). Derive it from the event; a later ``stop``
+            # still overrides when one exists.
+            stop_reason = f"cost_cap:{task_id}"
         elif kind == "stop_after_reached":
             # The runner writes this immediately before the paired ``stop``.
             # If the process crashes between the two writes, a rebuild must

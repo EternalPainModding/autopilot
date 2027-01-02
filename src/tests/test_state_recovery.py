@@ -235,6 +235,54 @@ class LedgerRebuildTests(unittest.TestCase):
         self.assertEqual(state["stop_reason"], "operator stop")
         self.assertEqual(state["status"], "stopped")
 
+    def test_rebuild_recovers_cost_cap_stop_reason(self):
+        # A spend-cap stop writes ``cost_blocked``/``cost_stop`` without a
+        # paired ``stop`` event; the live run ends ``cost_stopped`` with reason
+        # ``cost_cap:<task>``. Rebuild must reproduce that terminal state.
+        events = [
+            {"kind": "start", "task_id": "t1", "attempt": 1},
+            {"kind": "cost", "task_id": "t1", "amount_usd": 0.5},
+            {
+                "kind": "cost_blocked",
+                "task_id": "t1",
+                "reason": (
+                    "task t1: spent 0.0000 + estimate 0.5000 exceeds "
+                    "cap 0.1000"
+                ),
+            },
+            {
+                "kind": "cost_stop",
+                "task_id": "t1",
+                "reason": (
+                    "task t1: spent 0.0000 + estimate 0.5000 exceeds "
+                    "cap 0.1000"
+                ),
+            },
+            {
+                "kind": "task_transition",
+                "task_id": "t1",
+                "new": "blocked",
+                "reason": "cost_cap_exceeded",
+            },
+            {"kind": "blocked", "task_id": "t1", "reason": "cost_cap_exceeded"},
+        ]
+        state = rebuild_state_from_ledger(events)
+        self.assertEqual(state["status"], "cost_stopped")
+        self.assertEqual(state["stop_reason"], "cost_cap:t1")
+        by_id = {task["id"]: task for task in state["tasks"]}
+        self.assertEqual(by_id["t1"]["state"], "blocked")
+        self.assertEqual(by_id["t1"]["last_error"], "cost_cap_exceeded")
+
+    def test_rebuild_later_stop_overrides_cost_cap_reason(self):
+        # A later operator STOP still wins over a cost-cap reason.
+        events = [
+            {"kind": "cost_stop", "task_id": "t1", "reason": "cap"},
+            {"kind": "stop", "reason": "operator stop"},
+        ]
+        state = rebuild_state_from_ledger(events)
+        self.assertEqual(state["stop_reason"], "operator stop")
+        self.assertEqual(state["status"], "stopped")
+
 
 if __name__ == "__main__":
     unittest.main()
