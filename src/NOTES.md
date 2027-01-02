@@ -65,10 +65,15 @@ Scope: clean-room skeleton under `src/` per `docs/PRODUCT_PLAN.md` (sections
 - Unmet dependencies keep a task `PENDING` while the dependency is still
   active/pending; a missing or failed/blocked/stopped dependency transitions it
   to `BLOCKED` with a `missing_dependency:*` / `dependency_failed:*` reason.
-- Graceful STOP (current default): `honor_stop()` moves pending/ready/failed/
-  blocked tasks to `STOPPED`, leaves active tasks running, and claims are
-  refused with `StopRequested`. Active-task interruption remains opt-in target
-  state for a later round.
+- Graceful STOP (current default): `honor_stop()` moves *queued* tasks
+  (pending/ready) to `STOPPED`, leaves active tasks running, and claims are
+  refused with `StopRequested`. Failed/blocked/verified tasks keep their state
+  and `last_error`: the resume path (`restore_state`) turns every stopped task
+  back into a ready one, so stopping a non-queued task would silently resurrect
+  it past the retry policy (fail-fast, exhausted retries) and the explicit
+  `autopilot retry` control path. Resuming a stopped task also clears the stop
+  stamp from `last_error` (a pause is not an error of the task). Active-task
+  interruption remains opt-in target state for a later round.
 - `stop_after`: once the boundary task reaches a terminal/failed/blocked/stopped
   state, further claims raise `StopRequested`.
 - Missing required commit raises `MissingCommitError` and leaves the task

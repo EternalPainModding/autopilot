@@ -120,6 +120,24 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
   index path set, so ghost cleanup drops only task-introduced entries and
   pre-existing index entries are preserved even when the worktree copy is
   gone.
+- **STOP no longer resurrects failed/blocked/verified tasks on resume:**
+  `honor_stop()` (runner) and the `apply_stop` state rewrite (CLI/TUI) marked
+  every non-active, non-completed task `stopped` — including `failed`
+  (fail-fast, `retry: false`), `blocked` (retries exhausted), and `verified`.
+  The resume path (`restore_state`) turns every stopped task back into a
+  ready one, so a single STOP cycle silently resurrected fail-fast tasks
+  (spending paid attempts the retry policy forbade), requeued exhausted-retry
+  tasks past `autopilot retry`, and discarded verification state. STOP now
+  marks only *queued* tasks (`pending`/`ready`) stopped — matching the
+  documented "queued tasks are marked stopped" semantics — and resuming a
+  stopped task clears the stop stamp from `last_error` (a pause is not an
+  error of the task).
+- **TUI Status no longer lists healthy tasks as failures:** the failures
+  section listed any task with a `last_error`, so a `ready` task freshly
+  recovered from a stale lease (stamped `stale_lease_recovered` by state
+  recovery), or a resumed task carrying an old stop stamp, showed up as
+  broken. The section now lists only tasks whose state is actually
+  `failed`/`blocked`/`stalled`.
 
 - **Status projection and watchdog/command regressions:** expanded-glyph style
   span remapping, resolved status parity across TUI/headless/health (including
@@ -156,7 +174,15 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
   positive values preserved), and strict boolean env parsing (typos raise
   naming the variable for all five flags, valid values accepted, unset/empty
   defaults preserved), plus the watchdog fix() no-op when the leader lock is
-  held without a PID entry (clean report, leader-consistent `check()` issues).
+  held without a PID entry (clean report, leader-consistent `check()` issues),
+  plus stop/resume lifecycle regressions (`honor_stop` leaves fail-fast,
+  exhausted-retry, and verified tasks untouched with state and `last_error`
+  intact; a full stop/resume cycle cannot resurrect them and the ready list
+  holds only the queued task; resume clears the stop stamp while genuine
+  error records survive; an end-to-end run proves a fail-fast task is not
+  re-run — no second paid harness attempt — after an operator STOP and
+  resume; and the Status view failures section excludes ready/done tasks
+  that carry a `last_error`).
 
 ## [0.2.1] — 2027-01-01
 
