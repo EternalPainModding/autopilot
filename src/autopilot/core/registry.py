@@ -527,6 +527,13 @@ def _parse_endless(raw: Any) -> EndlessConfig:
                 repo_entry["stall_policy"] = _validate_stall_policy(
                     repo_entry.get("stall_policy"), "endless: repo stall_policy"
                 )
+            if "stall_action" in repo_entry:
+                # ``stall_action`` is the endless-level alias for the stall
+                # policy; repo entries promise the same alias (docs), so validate
+                # it here instead of silently dropping an invalid value.
+                repo_entry["stall_action"] = _validate_stall_policy(
+                    repo_entry.get("stall_action"), "endless: repo stall_action"
+                )
             repos.append(repo_entry)
         else:
             raise ConfigError("endless: each repo entry must be a mapping or string")

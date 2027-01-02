@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Regression tests: stall/stop_after config semantics that used to be ignored.
 
-Round 5 endless fixes: these settings were accepted (or even validated) but
-silently dropped, so an operator asking for a stall policy or a boundary got
-the default instead:
+Round 5/6 endless fixes: these settings were accepted (or even validated)
+but silently dropped, so an operator asking for a stall policy or a boundary
+got the default instead:
 
 - endless-level ``stall_policy``/``stall_action``/``stall_seconds``/
   ``stall_windows`` (validated into ``EndlessConfig.extra`` but never read by
   ``resolve_round_spec``);
+- repo-entry ``stall_action`` (promised in PRODUCT_QUICKSTART but ignored by
+  ``resolve_round_spec``, and not validated at parse time);
 - ``defaults.stall_action`` (parked in ``defaults.extra``, never read);
 - ``defaults.stop_after`` (parked in ``defaults.extra``, never read).
 
@@ -217,6 +219,32 @@ class EndlessStallChainTests(unittest.TestCase):
         data["endless"]["repos"][0]["stall_policy"] = "end_run"
         _, spec = _resolve(data)
         self.assertEqual(spec.stall_policy, "end_run")
+
+    def test_repo_entry_stall_action_reaches_round_spec(self):
+        # PRODUCT_QUICKSTART promises repo entries accept stall_policy/stall_action;
+        # only stall_policy was read, so repo-level stall_action silently fell
+        # back to the endless-level policy.
+        data = _endless_registry(stall_policy="wait")
+        data["endless"]["repos"][0]["stall_action"] = "end_run"
+        _, spec = _resolve(data)
+        self.assertEqual(spec.stall_policy, "end_run")
+
+    def test_repo_entry_stall_policy_beats_repo_stall_action(self):
+        data = _endless_registry()
+        entry = data["endless"]["repos"][0]
+        entry["stall_action"] = "end_run"
+        entry["stall_policy"] = "wait"
+        _, spec = _resolve(data)
+        self.assertEqual(spec.stall_policy, "wait")
+
+    def test_repo_entry_stall_action_invalid_rejected_at_parse(self):
+        # Same fail-closed rule as task-level stall_action: an invalid alias must
+        # be a configuration error, not a silent fallback to a lower policy.
+        data = _endless_registry()
+        data["endless"]["repos"][0]["stall_action"] = "bogus"
+        with self.assertRaises(ConfigError) as ctx:
+            _resolve(data)
+        self.assertIn("stall_action", str(ctx.exception))
 
     def test_endless_stall_policy_wins_over_defaults(self):
         _, spec = _resolve(

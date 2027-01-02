@@ -344,6 +344,7 @@ def resolve_round_spec(
         stall_seconds_float = None
     stall_policy = (
         repo_entry.get("stall_policy")
+        or repo_entry.get("stall_action")
         or endless_extra.get("stall_policy")
         or endless_extra.get("stall_action")
         or defaults.stall_policy
