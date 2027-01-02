@@ -86,7 +86,9 @@ DEFAULT_FIELDS = frozenset(
         "harness",
         "stall_seconds",
         "stall_policy",
+        "stall_action",
         "stall_windows",
+        "stop_after",
         "lease_seconds",
         "lease_ttl_seconds",
         "verify_timeout_seconds",
@@ -104,6 +106,7 @@ class RegistryDefaults:
     stall_seconds: float = 3600.0
     stall_policy: str | None = None
     stall_windows: int | None = None
+    stop_after: str | None = None
     verify_timeout_seconds: float = DEFAULT_VERIFY_TIMEOUT_SECONDS
     lease_seconds: float = 3600.0
     repo: str | None = None
@@ -122,6 +125,7 @@ class RegistryDefaults:
             "stall_seconds": self.stall_seconds,
             "stall_policy": self.stall_policy,
             "stall_windows": self.stall_windows,
+            "stop_after": self.stop_after,
             "verify_timeout_seconds": self.verify_timeout_seconds,
             "lease_seconds": self.lease_seconds,
             "repo": self.repo,
@@ -330,8 +334,20 @@ def _parse_defaults(raw: Any) -> RegistryDefaults:
     stall_policy = _validate_stall_policy(
         raw.get("stall_policy"), "defaults: stall_policy"
     )
+    if stall_policy is None:
+        # ``stall_action`` is the task-level alias for the stall policy; accept
+        # it in defaults too instead of silently ignoring the setting.
+        stall_policy = _validate_stall_policy(
+            raw.get("stall_action"), "defaults: stall_action"
+        )
     stall_windows = _as_optional_int(
         raw.get("stall_windows"), "defaults: stall_windows", minimum=1
+    )
+    stop_after_raw = raw.get("stop_after")
+    stop_after = (
+        str(stop_after_raw).strip()
+        if stop_after_raw is not None and str(stop_after_raw).strip()
+        else None
     )
     verify_timeout_seconds = _positive_float_or_default(
         raw.get("verify_timeout_seconds"),
@@ -350,6 +366,7 @@ def _parse_defaults(raw: Any) -> RegistryDefaults:
         ),
         stall_policy=stall_policy,
         stall_windows=stall_windows,
+        stop_after=stop_after,
         verify_timeout_seconds=verify_timeout_seconds,
         lease_seconds=_as_float(
             lease_raw, "lease_seconds", task_id="defaults", minimum=0.0
@@ -582,6 +599,25 @@ def _parse_endless(raw: Any) -> EndlessConfig:
     for key in ("stall_policy", "stall_action"):
         if key in extra:
             _validate_stall_policy(extra.get(key), f"endless: {key}")
+    # Endless-level stall budgets are honored by resolve_round_spec (repo
+    # entry > endless > defaults); validate them here so malformed values fail
+    # closed at load time instead of being silently coerced per round.
+    if extra.get("stall_seconds") is not None:
+        stall_seconds_raw = extra["stall_seconds"]
+        if isinstance(stall_seconds_raw, bool):
+            raise ConfigError("endless: stall_seconds must be a number")
+        try:
+            stall_seconds_value = float(stall_seconds_raw)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ConfigError("endless: stall_seconds must be a number") from exc
+        if not math.isfinite(stall_seconds_value) or stall_seconds_value < 0:
+            raise ConfigError(
+                "endless: stall_seconds must be finite and >= 0"
+            )
+    if extra.get("stall_windows") is not None:
+        _as_optional_int(
+            extra["stall_windows"], "endless: stall_windows", minimum=1
+        )
     if enabled and not model:
         raise ConfigError("endless: 'model' is required when enabled")
     return EndlessConfig(
@@ -662,6 +698,10 @@ def parse_registry_mapping(data: Mapping[str, Any]) -> TaskRegistry:
             if task.stop_after:
                 stop_after = task.stop_after
                 break
+    if stop_after is None:
+        # Lowest-precedence boundary source: defaults.stop_after (previously
+        # parsed into defaults.extra and silently ignored).
+        stop_after = defaults.stop_after
     if stop_after is not None and stop_after not in seen:
         raise ConfigError(f"stop_after references unknown task id: {stop_after}")
     endless = _parse_endless(data.get("endless"))

@@ -330,15 +330,30 @@ def resolve_round_spec(
         retries_int = max(0, int(retries))
     except (TypeError, ValueError, OverflowError):
         retries_int = 0
-    stall_seconds = repo_entry.get("stall_seconds", defaults.stall_seconds)
+    # Stall settings resolve repo entry > endless level > defaults, matching
+    # the precedence used for verify_commands/harness/retries. The endless
+    # level lives in EndlessConfig.extra (validated at parse time).
+    endless_extra = endless.extra if isinstance(endless.extra, Mapping) else {}
+    stall_seconds = repo_entry.get(
+        "stall_seconds",
+        endless_extra.get("stall_seconds", defaults.stall_seconds),
+    )
     try:
         stall_seconds_float = float(stall_seconds) if stall_seconds is not None else None
     except (TypeError, ValueError, OverflowError):
         stall_seconds_float = None
-    stall_policy = repo_entry.get("stall_policy") or defaults.stall_policy
+    stall_policy = (
+        repo_entry.get("stall_policy")
+        or endless_extra.get("stall_policy")
+        or endless_extra.get("stall_action")
+        or defaults.stall_policy
+    )
     if stall_policy:
         parse_stall_policy(stall_policy)
-    stall_windows = repo_entry.get("stall_windows", defaults.stall_windows)
+    stall_windows = repo_entry.get(
+        "stall_windows",
+        endless_extra.get("stall_windows", defaults.stall_windows),
+    )
     try:
         stall_windows_int = int(stall_windows) if stall_windows is not None else None
     except (TypeError, ValueError, OverflowError):
