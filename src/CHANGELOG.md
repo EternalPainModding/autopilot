@@ -23,6 +23,19 @@ Endless-phase resilience and commit-safety hardening on top of 0.2.1.
   `src/tests/test_supervisor_headless.py::SupervisorCostTests`
   (`test_cost_cap_breach_after_run_rebuild_keeps_stop_reason` plus the claim-time
   parity assertions in `test_cost_cap_unknown_estimate_blocks_before_claim`).
+- **Restart after a crash stalled on a valid active lease:** a SIGKILL/OOM
+  leaves the active task RUNNING in `state.json` with a lease that may still
+  be unexpired. The next supervisor restores that state, but its run loop sees
+  no READY task and exits partial-failure with zero progress until the lease
+  TTL (default 3600s) expires. Because the new process holds the exclusive
+  leader flock, its restored active lease cannot belong to a live supervisor;
+  the runner now requeues active restored tasks with a `stale_lease_recovered`
+  ledger audit event before claiming work, matching the watchdog's stale-lease
+  recovery (which also treats the free flock as authoritative). The crashed
+  attempt still counts toward retries, and an explicit STOP still ends the run
+  before any requeue. Covered by
+  `src/tests/test_supervisor_headless.py::SupervisorRestartRecoveryTests`
+  (seeded valid-lease crash state, full chain requeue/completion/ledger audit).
 - **Ledger alert backfill re-delivered every historical incident:** repeated
   `emit_alerts_from_ledger` or a supervisor stop after the dedupe window re-sent
   old `cost_stop` alerts because pruning used an absolute difference against

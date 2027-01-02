@@ -29,6 +29,7 @@ from autopilot.core.errors import (
 )
 from autopilot.core.ledger import Ledger, cost_summary, redact_text
 from autopilot.core.models import (
+    ACTIVE_STATES,
     DEFAULT_VERIFY_TIMEOUT_SECONDS,
     CostRecord,
     Task,
@@ -1666,6 +1667,38 @@ class Supervisor:
             clear_pid_file(pid_path, expected_pid=os.getpid())
             lock.release()
 
+    def _requeue_orphaned_leases(self) -> list[str]:
+        """Requeue active tasks left by a previous leader that has exited.
+
+        ``run()`` holds the leader lock while calling this, so a valid,
+        unexpired lease in restored state cannot belong to a live supervisor:
+        the flock is exclusive and any previous holder is gone. Waiting out
+        the lease TTL (default 3600s) after a crash/SIGKILL would stall the
+        run with a partial-failure report and zero progress. Mirrors the
+        watchdog's stale-lease recovery, which also treats the free flock as
+        authoritative.
+        """
+        requeued: list[str] = []
+        for task in self.queue.tasks():
+            if task.state not in ACTIVE_STATES:
+                continue
+            old = task.state.value
+            task.state = TaskState.READY
+            task.lease_owner = None
+            task.leased_at = None
+            task.lease_expires_at = None
+            task.last_error = "stale_lease_recovered"
+            requeued.append(task.id)
+            self._ledger(
+                "stale_lease_recovered",
+                task_id=task.id,
+                old=old,
+                new="ready",
+                reason="supervisor_dead",
+                source=self.owner,
+            )
+        return requeued
+
     def _run_inner(self) -> RunReport:
         self.store.ensure_dir()
         if self.restore:
@@ -1692,7 +1725,15 @@ class Supervisor:
         if self._stop_signal():
             return self._finish_stopped()
 
-        self._save(status="running", current_task=None, running=False)
+        # The leader lock is held for the whole run, so active leases in the
+        # restored state belong to a leader that has exited; requeue them so
+        # a crash does not stall until the lease TTL expires.
+        requeued = self._requeue_orphaned_leases()
+        self._save(
+            status="ready" if requeued else "running",
+            current_task=None,
+            running=False,
+        )
         started = 0
         had_failure = False
         boundary_reached = False

@@ -11,6 +11,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -404,6 +405,80 @@ class SupervisorStopTests(unittest.TestCase):
             self.assertEqual(queue2.get("t1").state, TaskState.FAILED)
             self.assertEqual(queue2.get("t1").attempts, 1)
             self.assertEqual(queue2.get("t2").state, TaskState.DONE)
+
+
+class SupervisorRestartRecoveryTests(unittest.TestCase):
+    def test_restart_requeues_active_task_with_valid_lease(self):
+        # Regression: a crash/SIGKILL leaves the active task in state.json
+        # with a lease that is still valid. The new supervisor holds the
+        # leader lock, so that lease cannot belong to a live run; waiting for
+        # the lease TTL (default 3600s) stalled recovery with a partial
+        # failure and zero progress. The runner must requeue it the same way
+        # the watchdog does when the lock is free.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            seed_store = StateStore(tmp_path / "state")
+            now = time.time()
+            seed_store.save(
+                {
+                    "status": "running",
+                    "running": True,
+                    "current_task": "setup",
+                    "tasks": [
+                        {
+                            "id": "setup",
+                            "state": "running",
+                            "attempts": 1,
+                            "lease_owner": "supervisor",
+                            "leased_at": now - 5,
+                            "lease_expires_at": now + 3595,
+                        }
+                    ],
+                }
+            )
+            starts: list[str] = []
+
+            def on_start(task, workspace):
+                starts.append(task.id)
+                return HarnessResult(completed=True, exit_code=0, summary="ok")
+
+            supervisor, queue, store, ledger = _make_env(
+                tmp_path,
+                [
+                    Task(
+                        id="setup",
+                        title="Setup before crash",
+                        model="provider-a/model-a",
+                        commit_required=False,
+                        lease_seconds=3600,
+                    ),
+                    Task(
+                        id="after",
+                        title="After setup",
+                        model="provider-a/model-a",
+                        deps=("setup",),
+                        commit_required=False,
+                    ),
+                ],
+                harness_factory=lambda task: FakeHarness(on_start),
+            )
+            report = supervisor.run()
+            self.assertEqual(report.outcome, RunOutcome.COMPLETED)
+            self.assertEqual(starts, ["setup", "after"])
+            # The crashed attempt is counted, then the resumed run completes.
+            self.assertEqual(queue.get("setup").attempts, 2)
+            self.assertEqual(queue.get("setup").state, TaskState.DONE)
+            self.assertEqual(queue.get("after").state, TaskState.DONE)
+            recovered = [
+                event
+                for event in ledger.read_all()
+                if event.get("kind") == "stale_lease_recovered"
+            ]
+            self.assertEqual(len(recovered), 1)
+            self.assertEqual(recovered[0]["task_id"], "setup")
+            self.assertEqual(recovered[0]["old"], "running")
+            self.assertEqual(recovered[0]["new"], "ready")
+            self.assertEqual(store.load()["status"], "completed")
 
 
 class SupervisorCostTests(unittest.TestCase):
